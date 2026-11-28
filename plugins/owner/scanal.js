@@ -37,12 +37,6 @@ const WRAPPERS = [
   'documentWithCaptionMessage'
 ]
 
-let currentStage = 'Inicializando'
-
-function log(...args) {
-  console.log('[SCANAL]', ...args)
-}
-
 function encodeVarint(value) {
   const bytes = []
   let n = BigInt(value)
@@ -62,16 +56,6 @@ function encodeLengthDelimited(field, data) {
     encodeVarint(data.length),
     data
   ])
-}
-
-async function chatDebug(sock, jid, message) {
-  try {
-    await sock.sendMessage(jid, {
-      text: `🔧 *SCANAL DEBUG*\n${message}`
-    })
-  } catch (error) {
-    log('No se pudo enviar debug:', error.message)
-  }
 }
 
 function getChannelCode(url) {
@@ -188,8 +172,6 @@ function installAudioPatch() {
 
   patchedEncode[PATCHED] = true
   Message.encode = patchedEncode
-
-  log('Parche protobuf campo 134 instalado')
 }
 
 async function probeVideo(file) {
@@ -258,8 +240,6 @@ async function convertVideo(input, webpPath, oggPath, duration) {
     ])
 
     stickerSize = fs.statSync(webpPath).size
-
-    log('Compresión:', preset, stickerSize)
 
     if (stickerSize <= MAX_STICKER_SIZE) {
       completed = true
@@ -348,7 +328,6 @@ async function createWaveform(oggPath) {
 async function createSoundSticker(
   sock,
   channelId,
-  debugJid,
   webpBuffer,
   oggBuffer,
   oggPath
@@ -360,10 +339,6 @@ async function createSoundSticker(
       'No existe waUploadToServer en esta versión de Baileys.'
     )
   }
-
-  currentStage = 'Subiendo audio'
-
-  await chatDebug(sock, debugJid, 'Iniciando subida del audio...')
 
   const uploadedAudio = await prepareWAMessageMedia(
     {
@@ -383,22 +358,6 @@ async function createSoundSticker(
     throw new Error('Baileys no devolvió audioMessage.')
   }
 
-  const audioKeys = Object.keys(audio)
-
-  log('Audio subido:', audioKeys)
-
-  await chatDebug(
-    sock,
-    debugJid,
-    `AUDIO SUBIDO\n` +
-    `Campos: ${audioKeys.join(', ')}\n` +
-    `DirectPath: ${Boolean(audio.directPath)}\n` +
-    `FileSha256: ${Boolean(audio.fileSha256)}\n` +
-    `FileEncSha256: ${Boolean(audio.fileEncSha256)}\n` +
-    `MediaKey: ${Boolean(audio.mediaKey)}\n` +
-    `URL: ${Boolean(audio.url)}`
-  )
-
   if (
     !audio.directPath ||
     !audio.fileSha256 ||
@@ -408,10 +367,6 @@ async function createSoundSticker(
       'Faltan los datos esenciales de la subida del audio.'
     )
   }
-
-  currentStage = 'Subiendo sticker'
-
-  await chatDebug(sock, debugJid, 'Subiendo sticker animado...')
 
   const uploadedSticker = await prepareWAMessageMedia(
     {
@@ -474,8 +429,6 @@ async function createSoundSticker(
   pendingAudio.set(hash, audioBytes)
 
   try {
-    currentStage = 'Construyendo mensaje compuesto'
-
     const generated = generateWAMessageFromContent(
       channelId,
       {
@@ -489,8 +442,6 @@ async function createSoundSticker(
     if (!generated?.message || !generated?.key?.id) {
       throw new Error('No se pudo construir el mensaje.')
     }
-
-    currentStage = 'Enviando mensaje al canal'
 
     await sock.relayMessage(
       channelId,
@@ -520,8 +471,6 @@ export default {
     const webpPath = path.join(tmp, `scanal_${id}.webp`)
     const oggPath = path.join(tmp, `scanal_${id}.ogg`)
 
-    currentStage = 'Iniciando'
-
     try {
       await react('⏳')
 
@@ -539,8 +488,6 @@ export default {
 
       const channelCode = getChannelCode(channelUrl)
 
-      currentStage = 'Buscando video citado'
-
       const message = msg.message || {}
       const context = getContext(message)
       const quoted = context?.quotedMessage
@@ -549,19 +496,6 @@ export default {
       const quotedVideo = findVideo(quoted)
 
       const video = directVideo || quotedVideo
-
-      log('Mensaje:', Object.keys(message))
-      log('Contexto:', Boolean(context))
-      log('Video directo:', Boolean(directVideo))
-      log('Video citado:', Boolean(quotedVideo))
-
-      await chatDebug(
-        sock,
-        from,
-        `Etapa: detección de video\n` +
-        `Video directo: ${Boolean(directVideo)}\n` +
-        `Video citado: ${Boolean(quotedVideo)}`
-      )
 
       if (!video) {
         throw new Error(
@@ -573,8 +507,6 @@ export default {
         throw new Error('No se encontró el ID del video citado.')
       }
 
-      currentStage = 'Obteniendo información del canal'
-
       const metadata = await sock.newsletterMetadata(
         'invite',
         channelCode
@@ -583,12 +515,6 @@ export default {
       if (!metadata?.id) {
         throw new Error('No se pudo obtener el ID del canal.')
       }
-
-      log('Canal:', metadata.id)
-
-      currentStage = 'Descargando video'
-
-      await chatDebug(sock, from, 'Descargando video citado...')
 
       const target = directVideo
         ? msg
@@ -616,27 +542,7 @@ export default {
 
       fs.writeFileSync(input, videoBuffer)
 
-      log('Video descargado:', videoBuffer.length, 'bytes')
-
-      await chatDebug(
-        sock,
-        from,
-        `Video descargado: ${(videoBuffer.length / 1024).toFixed(1)} KB`
-      )
-
-      currentStage = 'Analizando video'
-
       const duration = await probeVideo(input)
-
-      log('Duración procesada:', duration)
-
-      currentStage = 'Convirtiendo video y audio'
-
-      await chatDebug(
-        sock,
-        from,
-        `Convirtiendo video y audio...\nDuración máxima: ${duration} segundos.`
-      )
 
       const converted = await convertVideo(
         input,
@@ -645,68 +551,30 @@ export default {
         duration
       )
 
-      log('WebP:', converted.webp.length)
-      log('OGG:', converted.ogg.length)
-
-      currentStage = 'Preparando sticker con audio'
-
-      await chatDebug(
-        sock,
-        from,
-        `Conversión completada.\n` +
-        `WebP: ${(converted.webp.length / 1024).toFixed(1)} KB\n` +
-        `OGG: ${(converted.ogg.length / 1024).toFixed(1)} KB`
-      )
-
-      currentStage = 'Publicando en canal'
-
-      await chatDebug(
-        sock,
-        from,
-        'Subiendo los archivos y construyendo el mensaje con audio...'
-      )
-
       const messageId = await createSoundSticker(
         sock,
         metadata.id,
-        from,
         converted.webp,
         converted.ogg,
         oggPath
       )
 
-      log('Relay ejecutado. ID:', messageId)
-
       await react('✅')
 
       return reply({
         text:
-          `✅ Solicitud de publicación enviada.\n\n` +
+          `✅ Sticker con audio publicado.\n\n` +
           `Canal: ${metadata.name || metadata.id}\n` +
-          `ID: ${messageId}\n\n` +
-          `Verifica en el canal que el sticker conserve el audio.`
+          `ID: ${messageId}`
       })
 
     } catch (error) {
-      log('ERROR:', error)
-      log('ETAPA:', currentStage)
+      console.error('[SCANAL]', error)
 
       await react('❌')
 
-      await chatDebug(
-        sock,
-        from,
-        `❌ Error en SCANAL\n\n` +
-        `Etapa: ${currentStage}\n` +
-        `Error: ${error.message}`
-      )
-
       return reply({
-        text:
-          `❌ *SCANAL ERROR*\n\n` +
-          `Etapa: ${currentStage}\n` +
-          `Error: ${error.message}\n\n` +
-          `Revisa también la consola del bot para más detalles.`
+        text: `❌ No se pudo publicar el sticker.\n${error.message}`
       })
 
     } finally {
@@ -716,7 +584,7 @@ export default {
             fs.unlinkSync(file)
           }
         } catch (error) {
-          log('No se pudo eliminar temporal:', file, error.message)
+          console.error('[SCANAL] Error eliminando temporal:', error)
         }
       }
     }
