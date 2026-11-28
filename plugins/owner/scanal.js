@@ -43,10 +43,8 @@ function log(...args) {
   console.log('[SCANAL]', ...args)
 }
 
-// Codifica un número como varint protobuf.
 function encodeVarint(value) {
   const bytes = []
-
   let n = BigInt(value)
 
   while (n > 127n) {
@@ -55,11 +53,9 @@ function encodeVarint(value) {
   }
 
   bytes.push(Number(n))
-
   return Buffer.from(bytes)
 }
 
-// Codifica un campo protobuf de tipo length-delimited.
 function encodeLengthDelimited(field, data) {
   return Buffer.concat([
     encodeVarint((field << 3) | 2),
@@ -131,25 +127,10 @@ function getContext(message) {
   return null
 }
 
-/*
- * Estructura que se inyecta:
- *
- * Message
- * └── 134: FutureProofMessage
- *     └── 1: Message
- *         └── 26: StickerMessage
- *             ├── campos normales del sticker
- *             ├── 24: 0
- *             └── 26: AudioMessage
- *
- * Se modifica Message.encode, no StickerMessage.encode.
- */
 function installAudioPatch() {
   const Message = proto.Message
 
-  if (Message.encode[PATCHED]) {
-    return
-  }
+  if (Message.encode[PATCHED]) return
 
   const originalEncode = Message.encode
 
@@ -170,10 +151,6 @@ function installAudioPatch() {
       return originalEncode.call(this, message, writer)
     }
 
-    /*
-     * Evitamos que el encoder normal escriba el sticker
-     * como campo 26 directamente.
-     */
     const normalMessage = { ...message }
     delete normalMessage.stickerMessage
 
@@ -183,17 +160,10 @@ function installAudioPatch() {
       writer
     )
 
-    /*
-     * StickerMessage normal.
-     */
     const stickerBytes = proto.Message.StickerMessage
       .encode(sticker)
       .finish()
 
-    /*
-     * Campo 24: varint 0.
-     * Campo 26: AudioMessage.
-     */
     const stickerWithAudio = Buffer.concat([
       stickerBytes,
       encodeVarint(192),
@@ -201,30 +171,16 @@ function installAudioPatch() {
       encodeLengthDelimited(26, audioBytes)
     ])
 
-    /*
-     * Message interno:
-     * campo 26 = StickerMessage.
-     */
     const innerMessage = encodeLengthDelimited(
       26,
       stickerWithAudio
     )
 
-    /*
-     * FutureProofMessage:
-     * campo 1 = Message interno.
-     */
     const wrapper = encodeLengthDelimited(
       1,
       innerMessage
     )
 
-    /*
-     * Message exterior:
-     * campo 134 = FutureProofMessage.
-     *
-     * 134 * 8 + 2 = 1074.
-     */
     result.uint32(1074).bytes(wrapper)
 
     return result
@@ -392,6 +348,7 @@ async function createWaveform(oggPath) {
 async function createSoundSticker(
   sock,
   channelId,
+  debugJid,
   webpBuffer,
   oggBuffer,
   oggPath
@@ -406,6 +363,8 @@ async function createSoundSticker(
 
   currentStage = 'Subiendo audio'
 
+  await chatDebug(sock, debugJid, 'Iniciando subida del audio...')
+
   const uploadedAudio = await prepareWAMessageMedia(
     {
       audio: oggBuffer,
@@ -418,13 +377,51 @@ async function createSoundSticker(
     }
   )
 
-  const audio = uploadedAudio.audioMessage
+  const audio = uploadedAudio?.audioMessage
 
-  if (!audio?.url || !audio?.mediaKey || !audio?.fileSha256) {
-    throw new Error('La subida del audio no devolvió los datos necesarios.')
+  const audioKeys = Object.keys(audio || {})
+  const uploadKeys = Object.keys(uploadedAudio || {})
+
+  log('Resultado subida audio:', uploadKeys)
+  log('Campos AudioMessage:', audioKeys)
+
+  await chatDebug(
+    sock,
+    debugJid,
+    `DEBUG SUBIDA AUDIO\n` +
+    `Resultado: ${Boolean(uploadedAudio)}\n` +
+    `Propiedades: ${uploadKeys.join(', ') || 'ninguna'}\n` +
+    `AudioMessage: ${Boolean(audio)}\n` +
+    `Campos: ${audioKeys.join(', ') || 'ninguno'}\n` +
+    `URL: ${Boolean(audio?.url)}\n` +
+    `MediaKey: ${Boolean(audio?.mediaKey)}\n` +
+    `FileSha256: ${Boolean(audio?.fileSha256)}\n` +
+    `DirectPath: ${Boolean(audio?.directPath)}`
+  )
+
+  if (!audio) {
+    throw new Error(
+      `Baileys no devolvió audioMessage. Propiedades: ${uploadKeys.join(', ') || 'ninguna'}`
+    )
+  }
+
+  const missing = [
+    'url',
+    'mediaKey',
+    'fileSha256',
+    'fileEncSha256',
+    'directPath'
+  ].filter(key => !audio[key])
+
+  if (missing.length) {
+    throw new Error(
+      `Faltan campos en AudioMessage: ${missing.join(', ')}`
+    )
   }
 
   currentStage = 'Subiendo sticker'
+
+  await chatDebug(sock, debugJid, 'Subiendo sticker animado...')
 
   const uploadedSticker = await prepareWAMessageMedia(
     {
@@ -437,10 +434,12 @@ async function createSoundSticker(
     }
   )
 
-  const sticker = uploadedSticker.stickerMessage
+  const sticker = uploadedSticker?.stickerMessage
 
   if (!sticker?.fileSha256 || !sticker?.url) {
-    throw new Error('La subida del sticker no devolvió los datos necesarios.')
+    throw new Error(
+      'La subida del sticker no devolvió los datos necesarios.'
+    )
   }
 
   const waveform = await createWaveform(oggPath)
@@ -457,10 +456,6 @@ async function createSoundSticker(
     Math.ceil(Number(stdout.trim()) || 1)
   )
 
-  /*
-   * AudioMessage utilizado dentro del StickerMessage.
-   * No debe ser una nota de voz.
-   */
   const audioMessage = proto.Message.AudioMessage.create({
     url: audio.url,
     mimetype: AUDIO_MIMETYPE,
@@ -684,6 +679,7 @@ export default {
       const messageId = await createSoundSticker(
         sock,
         metadata.id,
+        from,
         converted.webp,
         converted.ogg,
         oggPath
@@ -692,13 +688,6 @@ export default {
       log('Relay ejecutado. ID:', messageId)
 
       await react('✅')
-
-      await chatDebug(
-        sock,
-        from,
-        `Relay completado.\nID: ${messageId}\n` +
-        `El servidor aceptó el envío. Comprueba la reproducción en el canal.`
-      )
 
       return reply({
         text:
