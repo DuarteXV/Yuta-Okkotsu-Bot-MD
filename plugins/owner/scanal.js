@@ -379,43 +379,33 @@ async function createSoundSticker(
 
   const audio = uploadedAudio?.audioMessage
 
-  const audioKeys = Object.keys(audio || {})
-  const uploadKeys = Object.keys(uploadedAudio || {})
+  if (!audio) {
+    throw new Error('Baileys no devolvió audioMessage.')
+  }
 
-  log('Resultado subida audio:', uploadKeys)
-  log('Campos AudioMessage:', audioKeys)
+  const audioKeys = Object.keys(audio)
+
+  log('Audio subido:', audioKeys)
 
   await chatDebug(
     sock,
     debugJid,
-    `DEBUG SUBIDA AUDIO\n` +
-    `Resultado: ${Boolean(uploadedAudio)}\n` +
-    `Propiedades: ${uploadKeys.join(', ') || 'ninguna'}\n` +
-    `AudioMessage: ${Boolean(audio)}\n` +
-    `Campos: ${audioKeys.join(', ') || 'ninguno'}\n` +
-    `URL: ${Boolean(audio?.url)}\n` +
-    `MediaKey: ${Boolean(audio?.mediaKey)}\n` +
-    `FileSha256: ${Boolean(audio?.fileSha256)}\n` +
-    `DirectPath: ${Boolean(audio?.directPath)}`
+    `AUDIO SUBIDO\n` +
+    `Campos: ${audioKeys.join(', ')}\n` +
+    `DirectPath: ${Boolean(audio.directPath)}\n` +
+    `FileSha256: ${Boolean(audio.fileSha256)}\n` +
+    `FileEncSha256: ${Boolean(audio.fileEncSha256)}\n` +
+    `MediaKey: ${Boolean(audio.mediaKey)}\n` +
+    `URL: ${Boolean(audio.url)}`
   )
 
-  if (!audio) {
+  if (
+    !audio.directPath ||
+    !audio.fileSha256 ||
+    !audio.fileEncSha256
+  ) {
     throw new Error(
-      `Baileys no devolvió audioMessage. Propiedades: ${uploadKeys.join(', ') || 'ninguna'}`
-    )
-  }
-
-  const missing = [
-    'url',
-    'mediaKey',
-    'fileSha256',
-    'fileEncSha256',
-    'directPath'
-  ].filter(key => !audio[key])
-
-  if (missing.length) {
-    throw new Error(
-      `Faltan campos en AudioMessage: ${missing.join(', ')}`
+      'Faltan los datos esenciales de la subida del audio.'
     )
   }
 
@@ -436,7 +426,7 @@ async function createSoundSticker(
 
   const sticker = uploadedSticker?.stickerMessage
 
-  if (!sticker?.fileSha256 || !sticker?.url) {
+  if (!sticker?.fileSha256 || !sticker?.directPath) {
     throw new Error(
       'La subida del sticker no devolvió los datos necesarios.'
     )
@@ -457,13 +447,13 @@ async function createSoundSticker(
   )
 
   const audioMessage = proto.Message.AudioMessage.create({
-    url: audio.url,
+    url: audio.url || undefined,
     mimetype: AUDIO_MIMETYPE,
     fileSha256: audio.fileSha256,
     fileLength: audio.fileLength,
     seconds,
     ptt: false,
-    mediaKey: audio.mediaKey,
+    mediaKey: audio.mediaKey || undefined,
     fileEncSha256: audio.fileEncSha256,
     directPath: audio.directPath,
     mediaKeyTimestamp: audio.mediaKeyTimestamp ||
