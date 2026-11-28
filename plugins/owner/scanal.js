@@ -302,7 +302,8 @@ async function createSoundSticker(sock, channelId, webpBuffer, oggBuffer, oggPat
       ptt: true
     },
     {
-      upload: sock.waUploadToServer
+      upload: sock.waUploadToServer,
+      jid: channelId
     }
   )
 
@@ -316,7 +317,8 @@ async function createSoundSticker(sock, channelId, webpBuffer, oggBuffer, oggPat
       isAnimated: true
     },
     {
-      upload: sock.waUploadToServer
+      upload: sock.waUploadToServer,
+      jid: channelId
     }
   )
 
