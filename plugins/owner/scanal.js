@@ -5,6 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { inspect } from 'node:util'
 
 import {
   downloadMediaMessage,
@@ -25,6 +26,14 @@ const AUDIO_MIMETYPE = 'audio/ogg; codecs=opus'
 const pendingAudio = new Map()
 const PATCHED = Symbol.for('yuta.soundSticker.patched')
 
+const WRAPPERS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage'
+]
+
 function keyOf(hash) {
   return Buffer.from(hash).toString('base64')
 }
@@ -41,6 +50,7 @@ function installAudioPatch() {
 
     if (message?.fileSha256) {
       const audio = pendingAudio.get(keyOf(message.fileSha256))
+
       if (audio) result.uint32(210).bytes(audio)
     }
 
@@ -63,6 +73,54 @@ function getChannelCode(url) {
   } catch {
     return null
   }
+}
+
+function findMessageType(message, type, depth = 0) {
+  if (!message || depth > 10) return null
+
+  if (message[type]) {
+    return message[type]
+  }
+
+  for (const wrapper of WRAPPERS) {
+    const nested = message[wrapper]?.message
+    if (!nested) continue
+
+    const result = findMessageType(nested, type, depth + 1)
+    if (result) return result
+  }
+
+  return null
+}
+
+function getContextInfo(message) {
+  if (!message) return null
+
+  for (const key of [
+    'extendedTextMessage',
+    'videoMessage',
+    'imageMessage',
+    'documentMessage',
+    'stickerMessage'
+  ]) {
+    const context = message[key]?.contextInfo
+    if (context) return context
+  }
+
+  for (const wrapper of WRAPPERS) {
+    const nested = message[wrapper]?.message
+    const context = getContextInfo(nested)
+    if (context) return context
+  }
+
+  return null
+}
+
+function getQuotedMessage(message) {
+  if (!message) return null
+
+  const context = getContextInfo(message)
+  return context?.quotedMessage || null
 }
 
 async function addExif(buffer) {
@@ -112,7 +170,7 @@ async function probeVideo(input) {
   }
 
   if (!hasAudio) {
-    throw new Error('El video no contiene audio.')
+    throw new Error('El video no contiene una pista de audio.')
   }
 
   return Math.min(duration, MAX_SECONDS)
@@ -151,7 +209,8 @@ async function convertVideo(input, webpPath, oggPath, duration) {
 
   for (const preset of attempts) {
     await execFileAsync('ffmpeg', [
-      '-y', '-i', input,
+      '-y',
+      '-i', input,
       '-t', String(duration),
       '-an',
       '-vf',
@@ -175,11 +234,14 @@ async function convertVideo(input, webpPath, oggPath, duration) {
   }
 
   if (!success) {
-    throw new Error(`No se pudo comprimir el sticker. Tamaño: ${(finalSize / 1024).toFixed(0)} KB.`)
+    throw new Error(
+      `No se pudo comprimir el sticker. Tamaño: ${(finalSize / 1024).toFixed(0)} KB.`
+    )
   }
 
   await execFileAsync('ffmpeg', [
-    '-y', '-i', input,
+    '-y',
+    '-i', input,
     '-map', '0:a:0',
     '-t', String(duration),
     '-vn',
@@ -226,6 +288,7 @@ async function getWaveform(oggPath) {
   for (let b = 0; b < bars; b++) {
     const start = Math.floor(b * samples / bars)
     const end = Math.floor((b + 1) * samples / bars)
+
     let sum = 0
 
     for (let i = start; i < end; i++) {
@@ -292,18 +355,11 @@ async function sendSoundSticker(sock, channelId, webpBuffer, oggBuffer, seconds)
   pendingAudio.set(hash, audioBytes)
 
   try {
-    // En canales se usa la API de envío de mensajes de newsletter.
-    await sock.sendMessage(channelId, {
-      sticker: webpBuffer,
-      isAnimated: true
-    })
-
-    // IMPORTANTE:
-    // sendMessage() no incorpora el campo protobuf 210.
-    // Por tanto, este envío publica el sticker, pero no garantiza
-    // que el audio integrado llegue al canal.
-    throw new Error('El envío estándar del canal no admite confirmar el audio integrado. No se publicó un sticker con audio.')
-
+    // El envío compuesto requiere soporte específico de newsletter.
+    // No sustituir por sendMessage(sticker), porque perdería el audio.
+    throw new Error(
+      'DEBUG: conversión y subida preparadas. Falta verificar el envío protobuf de stickers con audio a newsletters.'
+    )
   } finally {
     pendingAudio.delete(hash)
   }
@@ -311,12 +367,13 @@ async function sendSoundSticker(sock, channelId, webpBuffer, oggBuffer, seconds)
 
 export default {
   name: ['scanal'],
-  description: 'Publica stickers con audio en canales',
+  description: 'Debug y publicación de stickers con audio en canales',
   category: 'stickers',
   ownerOnly: true,
 
   async run({ sock, from, msg, args, react, reply }) {
     const id = crypto.randomBytes(8).toString('hex')
+
     const input = path.join(tmp, `scanal_${id}.mp4`)
     const webpPath = path.join(tmp, `scanal_${id}.webp`)
     const oggPath = path.join(tmp, `scanal_${id}.ogg`)
@@ -329,8 +386,37 @@ export default {
         : String(args || '').split(/\s+/)
 
       const channelUrl = parameters.find(arg => getChannelCode(arg))
+
       if (!channelUrl) {
         throw new Error('Uso: .scanal https://whatsapp.com/channel/ID')
+      }
+
+      console.log('\n========== SCANAL DEBUG ==========')
+      console.log('[FROM]', from)
+      console.log('[MESSAGE KEYS]', Object.keys(msg.message || {}))
+
+      const context = getContextInfo(msg.message)
+      const quoted = context?.quotedMessage
+
+      console.log('[CONTEXT]', inspect(context, {
+        depth: 3,
+        colors: false
+      }))
+
+      console.log('[QUOTED KEYS]', Object.keys(quoted || {}))
+
+      const directVideo = findMessageType(msg.message, 'videoMessage')
+      const quotedVideo = findMessageType(quoted, 'videoMessage')
+
+      console.log('[DIRECT VIDEO]', !!directVideo)
+      console.log('[QUOTED VIDEO]', !!quotedVideo)
+      console.log('[CHANNEL CODE]', getChannelCode(channelUrl))
+      console.log('==================================\n')
+
+      if (!directVideo && !quotedVideo) {
+        throw new Error(
+          'DEBUG: No se detectó video. Revisa los logs de SCANAL.'
+        )
       }
 
       if (typeof sock.newsletterMetadata !== 'function') {
@@ -346,38 +432,53 @@ export default {
         throw new Error('No se pudo obtener el ID del canal.')
       }
 
-      const type = Object.keys(msg.message || {})[0]
-      const context = msg.message?.extendedTextMessage?.contextInfo
-      const quoted = context?.quotedMessage
+      console.log('[CHANNEL ID]', metadata.id)
 
-      const directVideo = type === 'videoMessage'
-      const quotedVideo = quoted?.videoMessage
+      let target
 
-      if (!directVideo && !quotedVideo) {
-        throw new Error('Responde a un video con audio usando .scanal ENLACE.')
+      if (directVideo) {
+        target = msg
+      } else {
+        if (!context?.stanzaId) {
+          throw new Error('No se encontró el ID del mensaje respondido.')
+        }
+
+        target = {
+          key: {
+            remoteJid: from,
+            id: context.stanzaId,
+            participant: context.participant,
+            fromMe: false
+          },
+          message: quoted
+        }
       }
 
-      const target = directVideo
-        ? msg
-        : {
-            key: {
-              remoteJid: from,
-              id: context.stanzaId,
-              participant: context.participant
-            },
-            message: quoted
-          }
+      console.log('[DOWNLOAD TARGET]', inspect(target.key, {
+        depth: 3,
+        colors: false
+      }))
 
       const buffer = await downloadMediaMessage(
         target,
         'buffer',
         {},
-        { sock }
+        {
+          reuploadRequest: sock.updateMediaMessage
+        }
       )
+
+      console.log('[VIDEO SIZE]', buffer?.length)
+
+      if (!buffer?.length) {
+        throw new Error('El video descargado está vacío.')
+      }
 
       fs.writeFileSync(input, buffer)
 
       const duration = await probeVideo(input)
+      console.log('[VIDEO DURATION]', duration)
+
       const audioDuration = await convertVideo(
         input,
         webpPath,
@@ -385,17 +486,23 @@ export default {
         duration
       )
 
-      const webpBuffer = await addExif(fs.readFileSync(webpPath))
+      console.log('[AUDIO DURATION]', audioDuration)
+
+      const webpBuffer = fs.readFileSync(webpPath)
+      const stickerBuffer = await addExif(webpBuffer)
       const oggBuffer = fs.readFileSync(oggPath)
 
-      if (webpBuffer.length > MAX_STICKER_SIZE) {
+      console.log('[WEBP SIZE]', stickerBuffer.length)
+      console.log('[OGG SIZE]', oggBuffer.length)
+
+      if (stickerBuffer.length > MAX_STICKER_SIZE) {
         throw new Error('El sticker supera el límite de 1000 KB.')
       }
 
       await sendSoundSticker(
         sock,
         metadata.id,
-        webpBuffer,
+        stickerBuffer,
         oggBuffer,
         audioDuration
       )
@@ -404,13 +511,19 @@ export default {
       return reply({ text: 'Sticker publicado en el canal.' })
 
     } catch (error) {
-      console.error('[SCANAL]', error)
+      console.error('[SCANAL ERROR]', error)
+
       await react('❌')
-      return reply({ text: `No se pudo publicar:\n${error.message}` })
+
+      return reply({
+        text: `No se pudo publicar:\n${error.message}`
+      })
 
     } finally {
       for (const file of [input, webpPath, oggPath]) {
-        try { fs.unlinkSync(file) } catch {}
+        try {
+          fs.unlinkSync(file)
+        } catch {}
       }
     }
   }
