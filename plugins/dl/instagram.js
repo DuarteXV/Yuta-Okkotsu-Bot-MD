@@ -1,6 +1,12 @@
+
+import 'dotenv/config'
 import axios from "axios";
 
-const API_KEY = "Duarte-zz12";
+const API_KEY = process.env.ALYACORE_API_KEY;
+
+if (!API_KEY) {
+  throw new Error("Falta ALYACORE_API_KEY en el archivo .env");
+}
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
