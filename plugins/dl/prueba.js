@@ -56,8 +56,6 @@ async function sendAlbumMessage(sock, jid, medias, options = {}) {
 
     await delay(500);
   }
-
-  return album;
 }
 
 function extractPinterestImages(html) {
@@ -92,45 +90,65 @@ async function searchPinterest(query) {
   const url =
     `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}`;
 
-  const response = await axios.get(url, {
-    timeout: 25000,
-    maxRedirects: 5,
-    headers: {
-      "User-Agent": USER_AGENT,
-      "Accept": "text/html,application/xhtml+xml",
-      "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-      "Referer": "https://www.pinterest.com/"
-    }
-  });
+  let response;
+
+  try {
+    response = await axios.get(url, {
+      timeout: 25000,
+      maxRedirects: 5,
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        "Referer": "https://www.pinterest.com/"
+      }
+    });
+  } catch (error) {
+    const details = [
+      "❌ *ERROR DE PETICIÓN*",
+      `Mensaje: ${error.message}`,
+      `HTTP: ${error.response?.status || "Sin respuesta"}`,
+      `URL: ${url}`
+    ].join("\n");
+
+    error.debugMessage = details;
+    throw error;
+  }
 
   const html = response.data;
-
-  console.log("\n===== PINTEREST DEBUG =====");
-  console.log("Búsqueda:", query);
-  console.log("HTTP:", response.status);
-  console.log("URL final:", response.request?.res?.responseUrl);
-  console.log("HTML:", typeof html === "string" ? html.length : "No es texto");
-  console.log(
-    "Título:",
-    typeof html === "string"
-      ? html.match(/<title[^>]*>(.*?)<\/title>/i)?.[1]
-      : "No disponible"
-  );
-
-  const found = typeof html === "string"
-    ? [...new Set(
-        html.match(/https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+/gi) || []
-      )].slice(0, 15)
-    : [];
-
-  console.log("URLs pinimg:", found);
-  console.log("===========================\n");
 
   if (typeof html !== "string") {
     throw new Error("Pinterest no devolvió HTML válido");
   }
 
-  return extractPinterestImages(html);
+  const title =
+    html.match(/<title[^>]*>(.*?)<\/title>/i)?.[1] || "No encontrado";
+
+  const rawUrls = [
+    ...new Set(
+      html.match(/https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+/gi) || []
+    )
+  ];
+
+  const images = extractPinterestImages(html);
+
+  const debug = [
+    "🔧 *PINTEREST DEBUG*",
+    `Búsqueda: ${query}`,
+    `HTTP: ${response.status}`,
+    `URL final: ${response.request?.res?.responseUrl || url}`,
+    `HTML: ${html.length} caracteres`,
+    `Título: ${title.slice(0, 200)}`,
+    `Coincidencias pinimg: ${rawUrls.length}`,
+    `Imágenes válidas: ${images.length}`,
+    "",
+    "*Primeras URL detectadas:*",
+    ...(rawUrls.length
+      ? rawUrls.slice(0, 10).map((u, i) => `${i + 1}. ${u}`)
+      : ["Ninguna"])
+  ].join("\n");
+
+  return { images, debug };
 }
 
 export default {
@@ -145,8 +163,7 @@ export default {
         return await reply({
           text:
             `🔎 *PINTEREST SCRAPER DEBUG*\n\n` +
-            `Escribe qué imágenes quieres buscar.\n\n` +
-            `Ejemplo:\n${usedPrefix}prueba Goku`
+            `Ejemplo: ${usedPrefix}prueba Goku`
         });
       }
 
@@ -161,22 +178,22 @@ export default {
           `⏳ Extrayendo imágenes...`
       });
 
-      const results = await searchPinterest(query);
+      const { images, debug } = await searchPinterest(query);
 
-      if (!results.length) {
+      // Diagnóstico enviado directamente a WhatsApp.
+      await reply({ text: debug });
+
+      if (!images.length) {
         await react("❌");
-
         return await reply({
-          text:
-            `❌ No se encontraron imágenes para *${query}*.\n\n` +
-            `Revisa los registros de debug en la consola.`
+          text: "❌ No se encontraron imágenes."
         });
       }
 
       const chunks = [];
 
-      for (let i = 0; i < results.length; i += 8) {
-        chunks.push(results.slice(i, i + 8));
+      for (let i = 0; i < images.length; i += 8) {
+        chunks.push(images.slice(i, i + 8));
       }
 
       for (let i = 0; i < chunks.length; i++) {
@@ -190,31 +207,31 @@ export default {
           text:
             `🔎 *RESULTADOS DE PINTEREST*\n\n` +
             `Búsqueda: *${query}*\n` +
-            `Encontradas: *${results.length}*\n\n` +
+            `Encontradas: *${images.length}*\n\n` +
             list
         });
       }
 
-      const images = results.slice(0, 10);
+      const selected = images.slice(0, 10);
 
-      if (images.length >= 2) {
+      if (selected.length >= 2) {
         const caption =
           `✨ *PINTEREST SCRAPER*\n\n` +
           `🔎 Búsqueda: ${query}\n` +
-          `🖼️ Encontradas: ${results.length}\n` +
-          `📦 Enviadas: ${images.length}\n\n` +
+          `🖼️ Encontradas: ${images.length}\n` +
+          `📦 Enviadas: ${selected.length}\n\n` +
           `⚔️ _Yuta Okotsu MD | DuarteXV_`;
 
         await sendAlbumMessage(
           sock,
           from,
-          images.map(url => ({ url })),
+          selected.map(url => ({ url })),
           { caption, quoted: msg }
         );
       } else {
         await reply({
           text:
-            `⚠️ Solo se encontró ${images.length} imagen.`
+            `⚠️ Solo se encontró ${selected.length} imagen.`
         });
       }
 
@@ -228,9 +245,7 @@ export default {
       await reply({
         text:
           `❌ *ERROR EN PINTEREST*\n\n` +
-          `${error.response?.status
-            ? `HTTP ${error.response.status}`
-            : error.message}`
+          `${error.debugMessage || error.message}`
       });
     }
   }
