@@ -1,10 +1,19 @@
+
+import 'dotenv/config'
 import axios from "axios";
 import { generateWAMessageFromContent, generateWAMessage, delay } from "@whiskeysockets/baileys";
 
+const API_KEY = process.env.ALYACORE_API_KEY;
+
+if (!API_KEY) {
+  throw new Error("Falta ALYACORE_API_KEY en el archivo .env");
+}
+
 async function sendAlbumMessage(sock, jid, medias, options = {}) {
   if (medias.length < 2) throw new RangeError("Se necesitan al menos 2 imágenes para un álbum")
+
   const caption = options.caption || ""
-  const quoted  = options.quoted || null
+  const quoted = options.quoted || null
 
   const album = generateWAMessageFromContent(
     jid,
@@ -16,14 +25,17 @@ async function sendAlbumMessage(sock, jid, medias, options = {}) {
 
   for (let i = 0; i < medias.length; i++) {
     const { type, data } = medias[i]
+
     const img = await generateWAMessage(
       album.key.remoteJid,
       { [type]: data, ...(i === 0 ? { caption } : {}) },
       { upload: sock.waUploadToServer }
     )
+
     img.message.messageContextInfo = {
       messageAssociation: { associationType: 1, parentMessageKey: album.key }
     }
+
     await sock.relayMessage(img.key.remoteJid, img.message, { messageId: img.key.id })
     await delay(500)
   }
@@ -58,8 +70,8 @@ export default {
           `⏳ _Espera un momento..._`
       })
 
-      const res = await axios.get(`https://api.alyacore.xyz/search/pinterest`, {
-        params: { query: text, key: "Duarte-zz12" },
+      const res = await axios.get("https://api.alyacore.xyz/search/pinterest", {
+        params: { query: text, key: API_KEY },
         timeout: 10000
       })
 
@@ -74,7 +86,8 @@ export default {
         })
       }
 
-      const total  = Math.min(data.data.length, 10)
+      const total = Math.min(data.data.length, 10)
+
       const images = data.data.slice(0, total).map(img => ({
         type: "image",
         data: { url: img.hd }
@@ -92,12 +105,14 @@ export default {
 
     } catch (error) {
       await react("❌")
+
       await reply({
         text:
           `✨ ═══ 🫧 *PINTEREST* 🫧 ═══ ✨\n\n` +
           `❌ *Error:* ${error.message}\n\n` +
           `⚔️ _Yuta Okotsu MD | DuarteXV_`
       })
+
       console.error("Error en pinterest:", error)
     }
   }
