@@ -1,4 +1,5 @@
 
+import 'dotenv/config'
 import axios from 'axios';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -13,7 +14,11 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const API_URL = 'https://api.alyacore.xyz/dl/tiktok';
-const API_KEY = 'Duarte-zz12';
+const API_KEY = process.env.ALYACORE_API_KEY;
+
+if (!API_KEY) {
+  throw new Error('Falta ALYACORE_API_KEY en el archivo .env');
+}
 
 const TEMP_DIR = path.resolve(__dirname, '../../tmp');
 
