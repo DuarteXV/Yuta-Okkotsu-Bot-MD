@@ -1,3 +1,4 @@
+import 'dotenv/config'
 import axios from 'axios'
 import sharp from 'sharp'
 import { crc32 } from 'zlib'
@@ -12,6 +13,12 @@ import {
   proto
 } from '@whiskeysockets/baileys'
 import { db } from '../../database/db.js'
+
+const API_KEY = process.env.ALYACORE_API_KEY
+
+if (!API_KEY) {
+  throw new Error('Falta ALYACORE_API_KEY en el archivo .env')
+}
 
 MEDIA_PATH_MAP['sticker-pack'] = '/mms/document'
 MEDIA_HKDF_KEY_MAPPING['sticker-pack'] = 'Sticker Pack'
@@ -49,10 +56,12 @@ const makeZip = (files) => {
   const locals = []
   const centrals = []
   let offset = 0
+
   for (const [name, data] of Object.entries(files)) {
     const n = Buffer.from(name, 'utf8')
     const crc = crc32(data)
     const local = Buffer.alloc(30 + n.length)
+
     local.writeUInt32LE(0x04034b50, 0)
     local.writeUInt16LE(20, 4)
     local.writeUInt32LE(crc, 14)
@@ -60,7 +69,9 @@ const makeZip = (files) => {
     local.writeUInt32LE(data.length, 22)
     local.writeUInt16LE(n.length, 26)
     n.copy(local, 30)
+
     locals.push(local, data)
+
     const central = Buffer.alloc(46 + n.length)
     central.writeUInt32LE(0x02014b50, 0)
     central.writeUInt16LE(20, 4)
@@ -71,16 +82,20 @@ const makeZip = (files) => {
     central.writeUInt16LE(n.length, 28)
     central.writeUInt32LE(offset, 42)
     n.copy(central, 46)
+
     centrals.push(central)
     offset += local.length + data.length
   }
+
   const cd = Buffer.concat(centrals)
   const end = Buffer.alloc(22)
+
   end.writeUInt32LE(0x06054b50, 0)
   end.writeUInt16LE(centrals.length, 8)
   end.writeUInt16LE(centrals.length, 10)
   end.writeUInt32LE(cd.length, 12)
   end.writeUInt32LE(offset, 16)
+
   return Buffer.concat([...locals, cd, end])
 }
 
@@ -99,7 +114,7 @@ const withRetry = async (fn, attempt = 1) => {
 const searchStickerly = (query) =>
   withRetry(async () => {
     const { data } = await axios.get('https://api.alyacore.xyz/stickerly/search', {
-      params: { query, key: 'Duarte-zz12' }
+      params: { query, key: API_KEY }
     })
     return data
   })
@@ -107,7 +122,7 @@ const searchStickerly = (query) =>
 const getPackDetail = (url) =>
   withRetry(async () => {
     const { data } = await axios.get('https://api.alyacore.xyz/stickerly/detail', {
-      params: { url, key: 'Duarte-zz12' }
+      params: { url, key: API_KEY }
     })
     return data
   })
@@ -121,8 +136,10 @@ const sendStickerPack = async (sock, jid, { name, publisher, description, sticke
 
   const meta = stickers.map((s) => {
     if (s.sticker.length > 1024 * 1024) throw new Error('Un sticker supera 1MB')
+
     const fileName = sha256(s.sticker).toString('base64').replace(/\//g, '-') + '.webp'
     files[fileName] = s.sticker
+
     return {
       fileName,
       mimetype: 'image/webp',
@@ -164,6 +181,7 @@ const sendStickerPack = async (sock, jid, { name, publisher, description, sticke
 
   const m = generateWAMessageFromContent(jid, content, { quoted, userJid: sock.user.id })
   await sock.relayMessage(jid, m.message, { messageId: m.key.id })
+
   return m
 }
 
@@ -219,6 +237,7 @@ export default {
             const buf = await toBuffer(s.imageUrl)
             const animated = s.isAnimated || isAnimatedWebp(buf)
             const webp = isWebp(buf) ? buf : await toWebp(buf, animated)
+
             return { sticker: webp, isAnimated: animated, emojis: ['🎭'] }
           })
         )
