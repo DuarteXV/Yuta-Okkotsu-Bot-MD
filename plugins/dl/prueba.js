@@ -1,3 +1,4 @@
+
 import axios from "axios";
 import {
   generateWAMessageFromContent,
@@ -8,211 +9,107 @@ import {
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-function normalize(value) {
-  return String(value)
-    .replace(/\\u002F|\\x2F|\\\//gi, "/")
-    .replace(/\\u003D/gi, "=")
-    .replace(/&amp;/g, "&")
-    .replace(/%2F/gi, "/");
-}
+function extractPinterestJSON(html) {
+  const result = {};
 
-function extractUrls(text) {
-  const normalized = normalize(text);
   const regex =
-    /https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>]*)?/gi;
+    /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
 
-  return [...new Set(
-    (normalized.match(regex) || []).map(url =>
-      url.replace(/[),}\]]+$/g, "")
-    )
-  )];
-}
+  let match;
 
-function extractBalancedJSON(text, start) {
-  const opening = text[start];
-
-  if (opening !== "{" && opening !== "[") return null;
-
-  const closing = opening === "{" ? "}" : "]";
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let i = start; i < text.length; i++) {
-    const char = text[i];
-
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (char === "\\") {
-        escaped = true;
-      } else if (char === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (char === '"') {
-      inString = true;
-    } else if (char === opening) {
-      depth++;
-    } else if (char === closing) {
-      depth--;
-
-      if (depth === 0) {
-        return text.slice(start, i + 1);
-      }
-    }
-  }
-
-  return null;
-}
-
-function collectUrls(value, urls = []) {
-  if (typeof value === "string") {
-    urls.push(...extractUrls(value));
-    return urls;
-  }
-
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectUrls(item, urls);
-    }
-    return urls;
-  }
-
-  if (value && typeof value === "object") {
-    for (const item of Object.values(value)) {
-      collectUrls(item, urls);
-    }
-  }
-
-  return urls;
-}
-
-function inspectPinterestHTML(html) {
-  const normalized = normalize(html);
-
-  const markers = [
-    "__PWS_DATA__",
-    "initialReduxState",
-    "resourceResponses",
-    "pin_id",
-    "pinId",
-    "images",
-    "orig"
-  ];
-
-  const markerCounts = {};
-
-  for (const marker of markers) {
-    const regex = new RegExp(
-      marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-      "gi"
-    );
-
-    markerCounts[marker] = [...normalized.matchAll(regex)].length;
-  }
-
-  const scripts = [
-    ...normalized.matchAll(
-      /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
-    )
-  ];
-
-  const parsedData = [];
-  let jsonScripts = 0;
-
-  for (const match of scripts) {
-    const attributes = match[1] || "";
+  while ((match = regex.exec(html))) {
+    const attrs = match[1] || "";
     const body = match[2] || "";
 
-    if (!body.trim()) continue;
+    const id = attrs.match(/\bid=["']([^"']+)["']/i)?.[1];
 
-    let parsed = null;
+    if (
+      id !== "__PWS_DATA__" &&
+      id !== "__PWS_INITIAL_PROPS__"
+    ) continue;
 
-    // Primero intentamos interpretar el contenido completo.
     try {
-      parsed = JSON.parse(body.trim());
-    } catch {}
+      result[id] = JSON.parse(body.trim());
+    } catch (error) {
+      result[id] = {
+        __parseError: error.message,
+        __bodyLength: body.length
+      };
+    }
+  }
 
-    // También revisamos scripts que contienen JSON dentro de una asignación.
-    if (!parsed) {
-      const start = body.search(/[\[{]/);
+  return result;
+}
 
-      if (start !== -1) {
-        const candidate = extractBalancedJSON(body, start);
+function inspectObject(root, rootName) {
+  const interesting = [];
+  const imageUrls = new Set();
 
-        if (candidate) {
-          try {
-            parsed = JSON.parse(candidate);
-          } catch {}
-        }
+  const keyPattern =
+    /pin|search|feed|grid|resource|response|image|visual|query|term|bookmark|board|result/i;
+
+  const urlPattern =
+    /https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>]*)?/gi;
+
+  let visited = 0;
+
+  function walk(value, path, depth) {
+    if (!value || typeof value !== "object") {
+      if (typeof value === "string") {
+        const matches = value.match(urlPattern) || [];
+        for (const url of matches) imageUrls.add(url);
       }
+      return;
     }
 
-    if (parsed) {
-      jsonScripts++;
-      parsedData.push(parsed);
+    if (depth > 18 || visited > 100000) return;
+
+    visited++;
+
+    if (Array.isArray(value)) {
+      for (let i = 0; i < Math.min(value.length, 1000); i++) {
+        walk(value[i], `${path}[${i}]`, depth + 1);
+      }
+      return;
+    }
+
+    const keys = Object.keys(value);
+
+    for (const key of keys) {
+      const item = value[key];
+      const currentPath = `${path}.${key}`;
+
+      if (keyPattern.test(key) && interesting.length < 100) {
+        let detail;
+
+        if (Array.isArray(item)) {
+          detail = `Array(${item.length})`;
+        } else if (item && typeof item === "object") {
+          detail = `Objeto: ${Object.keys(item).slice(0, 15).join(", ")}`;
+        } else {
+          detail = String(item).slice(0, 120);
+        }
+
+        interesting.push(`${currentPath}\n  ${detail}`);
+      }
+
+      walk(item, currentPath, depth + 1);
     }
   }
 
-  const dataUrls = [];
-
-  for (const data of parsedData) {
-    collectUrls(data, dataUrls);
-  }
-
-  // Inspeccionamos también los scripts que no pudieron parsearse como JSON.
-  const scriptText = scripts
-    .map(match => match[2] || "")
-    .join("\n");
-
-  const scriptUrls = extractUrls(scriptText);
-
-  const images = [...new Set([
-    ...dataUrls,
-    ...scriptUrls
-  ])];
-
-  const pinIdMatches = [
-    ...normalized.matchAll(/"pin_id"\s*:\s*"([^"]+)"/gi)
-  ].map(match => match[1]);
-
-  const fragments = [];
-
-  for (const marker of [
-    "__PWS_DATA__",
-    "initialReduxState",
-    "resourceResponses",
-    "pin_id"
-  ]) {
-    const index = normalized.indexOf(marker);
-
-    if (index !== -1) {
-      fragments.push({
-        marker,
-        text: normalized.slice(
-          Math.max(0, index - 120),
-          Math.min(normalized.length, index + 650)
-        )
-      });
-    }
-  }
+  walk(root, rootName, 0);
 
   return {
-    images,
-    debug: {
-      htmlLength: html.length,
-      scriptCount: scripts.length,
-      jsonScripts,
-      markerCounts,
-      pinIds: [...new Set(pinIdMatches)].slice(0, 15),
-      dataUrls: [...new Set(dataUrls)].length,
-      scriptUrls: [...new Set(scriptUrls)].length,
-      fragments
-    }
+    visited,
+    interesting,
+    imageUrls: [...imageUrls]
   };
+}
+
+function normalizeJSON(value) {
+  return JSON.stringify(value)
+    .replace(/\\u002F|\\x2F|\\\//gi, "/")
+    .replace(/\\u003D/gi, "=");
 }
 
 async function searchPinterest(query) {
@@ -230,61 +127,69 @@ async function searchPinterest(query) {
     }
   });
 
-  if (typeof response.data !== "string") {
+  const html = response.data;
+
+  if (typeof html !== "string") {
     throw new Error("Pinterest no devolvió HTML válido");
   }
 
-  const result = inspectPinterestHTML(response.data);
+  const jsonObjects = extractPinterestJSON(html);
+
+  const reports = [];
+  const allImages = new Set();
+
+  for (const [name, data] of Object.entries(jsonObjects)) {
+    if (data.__parseError) {
+      reports.push(
+        `${name}: ERROR JSON (${data.__parseError})`
+      );
+      continue;
+    }
+
+    const inspection = inspectObject(data, name);
+
+    for (const image of inspection.imageUrls) {
+      allImages.add(image);
+    }
+
+    reports.push([
+      `📦 *${name}*`,
+      `Tipo: ${Array.isArray(data) ? "Array" : typeof data}`,
+      `Claves principales: ${Object.keys(data).slice(0, 35).join(", ")}`,
+      `Objetos inspeccionados: ${inspection.visited}`,
+      `URLs encontradas: ${inspection.imageUrls.length}`,
+      "",
+      "*RUTAS INTERESANTES:*",
+      ...(inspection.interesting.length
+        ? inspection.interesting.slice(0, 45)
+        : ["No se encontraron claves relacionadas."])
+    ].join("\n"));
+  }
 
   const title =
-    response.data.match(/<title[^>]*>(.*?)<\/title>/i)?.[1] ||
+    html.match(/<title[^>]*>(.*?)<\/title>/i)?.[1] ||
     "No encontrado";
 
-  const d = result.debug;
-
-  const debugMessage = [
-    "🔧 *PINTEREST DEEP DATA DEBUG*",
+  const debug = [
+    "🔧 *PINTEREST JSON STRUCTURE DEBUG*",
     `Búsqueda: ${query}`,
     `HTTP: ${response.status}`,
-    `URL: ${response.request?.res?.responseUrl || url}`,
-    `Título: ${title.slice(0, 100)}`,
-    `HTML: ${d.htmlLength} caracteres`,
+    `Título: ${title}`,
+    `HTML: ${html.length} caracteres`,
+    `JSON encontrados: ${Object.keys(jsonObjects).length}`,
+    `Imágenes encontradas: ${allImages.size}`,
     "",
-    "*ESTRUCTURA HTML*",
-    `Scripts encontrados: ${d.scriptCount}`,
-    `Scripts JSON interpretados: ${d.jsonScripts}`,
+    ...reports,
     "",
-    "*MARCADORES EN HTML*",
-    ...Object.entries(d.markerCounts).map(
-      ([key, value]) => `${key}: ${value}`
-    ),
-    "",
-    "*DATOS EXTRAÍDOS*",
-    `IDs de pines: ${d.pinIds.length}`,
-    `URLs dentro de JSON: ${d.dataUrls}`,
-    `URLs dentro de scripts: ${d.scriptUrls}`,
-    `Total de imágenes: ${result.images.length}`,
-    "",
-    "*PRIMEROS IDs DE PINES*",
-    ...(d.pinIds.length ? d.pinIds : ["Ninguno"]),
-    "",
-    "*FRAGMENTOS ENCONTRADOS*",
-    ...(d.fragments.length
-      ? d.fragments.map(
-          item =>
-            `📌 ${item.marker}\n${item.text.replace(/\s+/g, " ").slice(0, 650)}`
-        )
-      : ["No se encontraron los marcadores principales."]),
-    "",
-    "*PRIMERAS IMÁGENES*",
-    ...(result.images.length
-      ? result.images.slice(0, 8)
-      : ["No se extrajeron imágenes de los scripts JSON."])
+    "*PRIMERAS IMÁGENES:*",
+    ...(allImages.size
+      ? [...allImages].slice(0, 15)
+      : ["Ninguna"])
   ].join("\n");
 
   return {
-    images: result.images,
-    debug: debugMessage
+    images: [...allImages],
+    debug
   };
 }
 
@@ -341,7 +246,7 @@ async function sendAlbumMessage(sock, jid, medias, options = {}) {
 
 export default {
   name: ["prueba"],
-  description: "Diagnóstico de búsqueda de Pinterest",
+  description: "Diagnóstico de estructura interna de Pinterest",
   category: "test",
   ownerOnly: true,
 
@@ -361,68 +266,59 @@ export default {
         text:
           `🔎 *PINTEREST SCRAPER*\n\n` +
           `Buscando: *${query}*\n` +
-          `⏳ Inspeccionando datos internos...`
+          `⏳ Inspeccionando estructuras JSON...`
       });
 
       const { images, debug } = await searchPinterest(query);
 
-      await reply({ text: debug });
+      // WhatsApp limita el tamaño de los mensajes.
+      // Dividimos el diagnóstico en partes.
+      const lines = debug.split("\n");
+      const chunks = [];
+      let current = "";
 
-      if (!images.length) {
-        await react("❌");
+      for (const line of lines) {
+        if ((current + "\n" + line).length > 3500) {
+          chunks.push(current);
+          current = line;
+        } else {
+          current += (current ? "\n" : "") + line;
+        }
+      }
 
-        return reply({
+      if (current) chunks.push(current);
+
+      for (let i = 0; i < chunks.length; i++) {
+        await reply({
           text:
-            "❌ No se encontraron imágenes dentro de los datos HTML.\n\n" +
-            "Necesitamos revisar el diagnóstico para determinar " +
-            "cómo Pinterest entrega los resultados."
+            `🔧 *DIAGNÓSTICO ${i + 1}/${chunks.length}*\n\n` +
+            chunks[i]
         });
       }
 
-      await reply({
-        text:
-          `🖼️ *IMÁGENES ENCONTRADAS*\n` +
-          `Búsqueda: ${query}\n` +
-          `Total: ${images.length}\n\n` +
-          images.slice(0, 20).map((url, i) =>
-            `*${i + 1}.* ${url}`
-          ).join("\n\n")
-      });
+      if (images.length >= 2) {
+        const selected = images.slice(0, 10);
 
-      const selected = images.slice(0, 10);
-
-      if (selected.length >= 2) {
         await sendAlbumMessage(
           sock,
           from,
           selected.map(url => ({ url })),
           {
-            caption:
-              `📌 *PINTEREST*\n` +
-              `Búsqueda: ${query}\n` +
-              `Imágenes: ${selected.length}`,
+            caption: `📌 Pinterest: ${query}`,
             quoted: msg
           }
         );
-      } else {
-        await reply({
-          text: "⚠️ Se encontró una sola imagen; no se puede crear un álbum."
-        });
       }
 
-      await react("✅");
+      await react(images.length ? "✅" : "🔍");
 
     } catch (error) {
-      console.error("Pinterest debug:", error);
+      console.error("Pinterest:", error);
 
       await react("❌");
 
       await reply({
-        text:
-          `❌ *ERROR PINTEREST*\n\n` +
-          `${error.response?.status
-            ? `HTTP ${error.response.status}`
-            : error.message}`
+        text: `❌ Error: ${error.message}`
       });
     }
   }
