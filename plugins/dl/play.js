@@ -1,33 +1,66 @@
+
+import 'dotenv/config'
 import axios from 'axios'
 import { prepareWAMessageMedia } from '@whiskeysockets/baileys'
 
 const API_URL = 'https://api.alyacore.xyz/dl/fastytmp3'
 const SEARCH_URL = 'https://api.alyacore.xyz/search/yt'
-const API_KEY = 'Duarte-zz12'
+const API_KEY = process.env.ALYACORE_API_KEY
+
+if (!API_KEY) {
+  throw new Error('Falta ALYACORE_API_KEY en el archivo .env')
+}
+
 const LIMIT_MB = 80
 const LONG_AUDIO_SECONDS = 1800
 const ID_RE = /(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/|v\/))([\w-]{11})/
 
 const MEDIA_OPTS = {
-  options: { timeout: 0, maxRedirects: 10, maxContentLength: Infinity, maxBodyLength: Infinity, headers: { 'user-agent': 'Mozilla/5.0' } },
+  options: {
+    timeout: 0,
+    maxRedirects: 10,
+    maxContentLength: Infinity,
+    maxBodyLength: Infinity,
+    headers: { 'user-agent': 'Mozilla/5.0' }
+  },
   mediaUploadTimeoutMs: 1000 * 60 * 60
 }
 
 const pedirDescarga = (url) => {
-  const p = axios.get(API_URL, { params: { url, key: API_KEY }, timeout: 60000 }).then(r => r.data)
+  const p = axios.get(API_URL, {
+    params: { url, key: API_KEY },
+    timeout: 60000
+  }).then(r => r.data)
+
   p.catch(() => {})
   return p
 }
 
-const toSeconds = t => String(t || '').split(':').reduce((a, v) => a * 60 + (parseInt(v, 10) || 0), 0)
-const toNumber = v => parseInt(String(v || '').replace(/\D/g, ''), 10) || 0
+const toSeconds = t =>
+  String(t || '').split(':').reduce(
+    (a, v) => a * 60 + (parseInt(v, 10) || 0),
+    0
+  )
+
+const toNumber = v =>
+  parseInt(String(v || '').replace(/\D/g, ''), 10) || 0
 
 async function buscarVideo(query, id) {
   try {
-    const { data } = await axios.get(SEARCH_URL, { params: { query: id || query, key: API_KEY }, timeout: 30000 })
-    const results = data?.status && Array.isArray(data.result) ? data.result : []
-    const v = id ? results.find(r => r.url?.includes(id)) : results[0]
+    const { data } = await axios.get(SEARCH_URL, {
+      params: { query: id || query, key: API_KEY },
+      timeout: 30000
+    })
+
+    const results =
+      data?.status && Array.isArray(data.result) ? data.result : []
+
+    const v = id
+      ? results.find(r => r.url?.includes(id))
+      : results[0]
+
     if (!v) return null
+
     return {
       url: v.url,
       title: v.title,
@@ -46,14 +79,20 @@ async function buildLinkPreview(sock, imagen, title, description, url) {
   try {
     const { imageMessage } = await prepareWAMessageMedia(
       { image: { url: imagen } },
-      { upload: sock.waUploadToServer, mediaTypeOverride: 'thumbnail-link' }
+      {
+        upload: sock.waUploadToServer,
+        mediaTypeOverride: 'thumbnail-link'
+      }
     )
+
     return {
       'canonical-url': url,
       'matched-text': url,
       title,
       description,
-      jpegThumbnail: imageMessage?.jpegThumbnail ? Buffer.from(imageMessage.jpegThumbnail) : undefined,
+      jpegThumbnail: imageMessage?.jpegThumbnail
+        ? Buffer.from(imageMessage.jpegThumbnail)
+        : undefined,
       highQualityThumbnail: imageMessage || undefined
     }
   } catch {
@@ -63,7 +102,11 @@ async function buildLinkPreview(sock, imagen, title, description, url) {
 
 const getSize = async url => {
   try {
-    const head = await axios.head(url, { timeout: 4000, maxRedirects: 5 })
+    const head = await axios.head(url, {
+      timeout: 4000,
+      maxRedirects: 5
+    })
+
     return Number(head.headers['content-length']) || 0
   } catch {
     return 0
@@ -71,7 +114,11 @@ const getSize = async url => {
 }
 
 const cleanFileName = name =>
-  String(name).replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 100) || 'audio'
+  String(name)
+    .replace(/[\\/:*?"<>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100) || 'audio'
 
 function formatViews(views) {
   if (!views) return 'No disponible'
@@ -82,14 +129,15 @@ function formatViews(views) {
 }
 
 export default {
-  name: "play",
-  description: "Descarga música de YouTube",
-  category: "dl",
+  name: 'play',
+  description: 'Descarga música de YouTube',
+  category: 'dl',
   ownerOnly: false,
 
   async run({ sock, from, msg, react, reply, text, args }) {
     try {
-      const query = (text || args.join(" ")).trim()
+      const query = (text || args.join(' ')).trim()
+
       if (!query) {
         return reply({ text: '⛧ escribe el nombre o link del video' })
       }
@@ -112,7 +160,10 @@ export default {
       const title = info?.title || 'Sin título'
       const duration = info?.timestamp || 'No disponible'
       const vistas = formatViews(info?.views)
-      const thumbnail = info?.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+
+      const thumbnail =
+        info?.thumbnail ||
+        `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
 
       descarga ??= pedirDescarga(url)
 
@@ -122,41 +173,67 @@ export default {
         `⛧ duración › ${duration}\n` +
         `⛧ link › ${url}`
 
-      const linkPreview = await buildLinkPreview(sock, thumbnail, title, info?.author?.name || 'YouTube', url)
+      const linkPreview = await buildLinkPreview(
+        sock,
+        thumbnail,
+        title,
+        info?.author?.name || 'YouTube',
+        url
+      )
 
-      await sock.sendMessage(from, { text: captionText, linkPreview }, { quoted: msg })
+      await sock.sendMessage(
+        from,
+        { text: captionText, linkPreview },
+        { quoted: msg }
+      )
 
       const resDl = await descarga.catch(() => null)
-      const dl = resDl?.data?.dl || resDl?.data?.url || resDl?.result?.url || resDl?.url
+
+      const dl =
+        resDl?.data?.dl ||
+        resDl?.data?.url ||
+        resDl?.result?.url ||
+        resDl?.url
+
       if (!dl) {
         await react('❌')
-        return reply({ text: '⛧ error: la API no dio un link de audio' })
+        return reply({
+          text: '⛧ error: la API no dio un link de audio'
+        })
       }
 
-      const fileName = `${cleanFileName(resDl?.data?.title || title)}.mp3`
+      const fileName =
+        `${cleanFileName(resDl?.data?.title || title)}.mp3`
 
       const size = await getSize(dl)
       const sizeMB = size / 1024 / 1024
 
-      // Con peso conocido usa el límite de 80 MB; si no, cae a la duración
       const asDocument = size
         ? sizeMB >= LIMIT_MB
         : (info?.seconds || 0) > LONG_AUDIO_SECONDS
 
       if (asDocument) {
-        await sock.sendMessage(from, {
-          document: { url: dl },
-          mimetype: 'audio/mpeg',
-          fileName,
-          caption: '⛧ audio enviado como documento por peso'
-        }, { quoted: msg, ...MEDIA_OPTS })
+        await sock.sendMessage(
+          from,
+          {
+            document: { url: dl },
+            mimetype: 'audio/mpeg',
+            fileName,
+            caption: '⛧ audio enviado como documento por peso'
+          },
+          { quoted: msg, ...MEDIA_OPTS }
+        )
       } else {
-        await sock.sendMessage(from, {
-          audio: { url: dl },
-          mimetype: 'audio/mpeg',
-          fileName,
-          ptt: false
-        }, { quoted: msg, ...MEDIA_OPTS })
+        await sock.sendMessage(
+          from,
+          {
+            audio: { url: dl },
+            mimetype: 'audio/mpeg',
+            fileName,
+            ptt: false
+          },
+          { quoted: msg, ...MEDIA_OPTS }
+        )
       }
 
       await react('✅')
