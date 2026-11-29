@@ -103,16 +103,39 @@ async function searchPinterest(query) {
     }
   });
 
-  if (typeof response.data !== "string") {
+  const html = response.data;
+
+  console.log("\n===== PINTEREST DEBUG =====");
+  console.log("Búsqueda:", query);
+  console.log("HTTP:", response.status);
+  console.log("URL final:", response.request?.res?.responseUrl);
+  console.log("HTML:", typeof html === "string" ? html.length : "No es texto");
+  console.log(
+    "Título:",
+    typeof html === "string"
+      ? html.match(/<title[^>]*>(.*?)<\/title>/i)?.[1]
+      : "No disponible"
+  );
+
+  const found = typeof html === "string"
+    ? [...new Set(
+        html.match(/https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+/gi) || []
+      )].slice(0, 15)
+    : [];
+
+  console.log("URLs pinimg:", found);
+  console.log("===========================\n");
+
+  if (typeof html !== "string") {
     throw new Error("Pinterest no devolvió HTML válido");
   }
 
-  return extractPinterestImages(response.data);
+  return extractPinterestImages(html);
 }
 
 export default {
   name: ["prueba"],
-  description: "Busca y extrae imágenes de Pinterest",
+  description: "Prueba de búsqueda y extracción de Pinterest",
   category: "test",
   ownerOnly: true,
 
@@ -121,7 +144,7 @@ export default {
       if (!text?.trim()) {
         return await reply({
           text:
-            `🔎 *PINTEREST SCRAPER*\n\n` +
+            `🔎 *PINTEREST SCRAPER DEBUG*\n\n` +
             `Escribe qué imágenes quieres buscar.\n\n` +
             `Ejemplo:\n${usedPrefix}prueba Goku`
         });
@@ -146,13 +169,10 @@ export default {
         return await reply({
           text:
             `❌ No se encontraron imágenes para *${query}*.\n\n` +
-            `Pinterest podría haber limitado la consulta o ` +
-            `no haber incluido resultados en el HTML.`
+            `Revisa los registros de debug en la consola.`
         });
       }
 
-      // Enviar resultados en mensajes separados para evitar
-      // superar el límite de longitud de WhatsApp.
       const chunks = [];
 
       for (let i = 0; i < results.length; i += 8) {
@@ -175,7 +195,6 @@ export default {
         });
       }
 
-      // Enviar hasta 10 imágenes.
       const images = results.slice(0, 10);
 
       if (images.length >= 2) {
@@ -195,8 +214,7 @@ export default {
       } else {
         await reply({
           text:
-            `⚠️ Solo se encontró una imagen. ` +
-            `No es posible crear un álbum.`
+            `⚠️ Solo se encontró ${images.length} imagen.`
         });
       }
 
