@@ -1,7 +1,15 @@
+
+import 'dotenv/config'
 import axios from "axios";
 import ffmpeg from "fluent-ffmpeg";
 import { writeFile, readFile, unlink } from "fs/promises";
 import path from "path";
+
+const API_KEY = process.env.ALYACORE_API_KEY;
+
+if (!API_KEY) {
+  throw new Error("Falta ALYACORE_API_KEY en el archivo .env");
+}
 
 function decodeHtmlEntities(str) {
   return str
@@ -69,7 +77,7 @@ async function fixVideo(buffer) {
 
 async function downloadFacebookVideo(url) {
   const res = await axios.get("https://api.alyacore.xyz/dl/facebook", {
-    params: { url, key: "Duarte-zz12" },
+    params: { url, key: API_KEY },
     timeout: 25000
   });
 
