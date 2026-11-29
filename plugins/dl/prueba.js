@@ -104,7 +104,7 @@ async function searchPinterest(query) {
   const html = response.data;
 
   if (typeof html !== "string") {
-    throw new Error("HTML inválido");
+    throw new Error("Pinterest no devolvió HTML válido");
   }
 
   const normalized = html
@@ -112,20 +112,27 @@ async function searchPinterest(query) {
     .replace(/&amp;/g, "&")
     .replace(/%2F/gi, "/");
 
-  const occurrences = [];
+  const imageOccurrences = [];
   let position = 0;
 
   while (
-    (position = normalized.toLowerCase().indexOf("pinimg.com", position)) !== -1
+    (position = normalized.toLowerCase().indexOf("i.pinimg.com", position)) !== -1
   ) {
-    occurrences.push(
-      normalized.slice(
-        Math.max(0, position - 100),
-        Math.min(normalized.length, position + 250)
-      )
+    const before = normalized.slice(
+      Math.max(0, position - 10),
+      position
     );
 
-    position += 10;
+    if (!before.toLowerCase().endsWith("s.")) {
+      imageOccurrences.push(
+        normalized.slice(
+          Math.max(0, position - 150),
+          Math.min(normalized.length, position + 250)
+        )
+      );
+    }
+
+    position += 12;
   }
 
   const images = extractPinterestImages(normalized);
@@ -134,22 +141,22 @@ async function searchPinterest(query) {
     html.match(/<title[^>]*>(.*?)<\/title>/i)?.[1] || "No encontrado";
 
   const debug = [
-    "🔧 *PINTEREST DEEP DEBUG*",
+    "🔧 *PINTEREST IMAGE DEBUG*",
     `Búsqueda: ${query}`,
     `HTTP: ${response.status}`,
     `URL final: ${response.request?.res?.responseUrl || url}`,
     `HTML: ${html.length} caracteres`,
     `Título: ${title.slice(0, 150)}`,
-    `Apariciones de pinimg.com: ${occurrences.length}`,
+    `Referencias i.pinimg.com: ${imageOccurrences.length}`,
     `Imágenes extraídas: ${images.length}`,
     "",
-    "*Fragmentos encontrados:*",
-    ...(occurrences.length
-      ? occurrences.slice(0, 10).map(
+    "*Fragmentos de imágenes:*",
+    ...(imageOccurrences.length
+      ? imageOccurrences.slice(0, 12).map(
           (item, i) =>
-            `${i + 1}. ${item.replace(/\s+/g, " ").slice(0, 300)}`
+            `${i + 1}. ${item.replace(/\s+/g, " ").slice(0, 350)}`
         )
-      : ["No se encontraron apariciones."])
+      : ["No se encontraron referencias."])
   ].join("\n");
 
   return { images, debug };
@@ -179,23 +186,20 @@ export default {
         text:
           `🔎 *PINTEREST SCRAPER*\n\n` +
           `Buscando: *${query}*\n` +
-          `⏳ Extrayendo datos...`
+          `⏳ Extrayendo imágenes...`
       });
 
       const { images, debug } = await searchPinterest(query);
 
-      // Enviar diagnóstico al chat.
       await reply({ text: debug });
 
       if (!images.length) {
         await react("❌");
-
         return await reply({
           text: "❌ No se encontraron imágenes."
         });
       }
 
-      // Mostrar resultados.
       const chunks = [];
 
       for (let i = 0; i < images.length; i += 8) {
@@ -218,7 +222,6 @@ export default {
         });
       }
 
-      // Enviar álbum.
       const selected = images.slice(0, 10);
 
       if (selected.length >= 2) {
