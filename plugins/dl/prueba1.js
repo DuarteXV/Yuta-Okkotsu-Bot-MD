@@ -1,5 +1,12 @@
 
 import { delay } from '@whiskeysockets/baileys'
+import { execFile } from 'child_process'
+import { promisify } from 'util'
+import fs from 'fs/promises'
+import os from 'os'
+import path from 'path'
+
+const exec = promisify(execFile)
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -16,7 +23,6 @@ function cleanText(value) {
     .replace(/\\u002F/gi, '/')
     .replace(/\\\//g, '/')
     .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
     .replace(/\\u003D/gi, '=')
     .replace(/\\u0026/gi, '&')
 }
@@ -24,28 +30,22 @@ function cleanText(value) {
 function normalizeUrl(url) {
   return cleanText(url)
     .replace(/^["']|["']$/g, '')
-    .replace(/\\u003F/gi, '?')
+    .replace(/[),;]+$/g, '')
 }
 
 function isVideoUrl(url) {
   return /^https?:\/\//i.test(url) &&
-    (
-      /\.mp4(?:[?#]|$)/i.test(url) ||
-      /\.m3u8(?:[?#]|$)/i.test(url) ||
-      /\/videos?\//i.test(url)
-    )
+    /\.(?:mp4|m3u8)(?:[?#]|$)/i.test(url)
 }
 
-function extractVideoUrlsFromText(text) {
+function extractVideoUrls(text) {
   const found = new Set()
   const source = cleanText(text)
 
-  const regex =
-    /https?:\\?\/\\?\/[^"'\\\s<>]+/gi
+  const regex = /https?:\\?\/\\?\/[^"'\\\s<>]+/gi
 
   for (const match of source.matchAll(regex)) {
-    let url = normalizeUrl(match[0])
-    url = url.replace(/[),;]+$/g, '')
+    const url = normalizeUrl(match[0])
 
     if (isVideoUrl(url)) {
       found.add(url)
@@ -55,35 +55,33 @@ function extractVideoUrlsFromText(text) {
   return [...found]
 }
 
-function inspectObject(obj, debug = {}, found = new Set(), path = '', depth = 0) {
+function inspectObject(obj, debug = {}, found = new Set(), pathName = '', depth = 0) {
   if (!obj || typeof obj !== 'object' || depth > 12) {
     return { found, debug }
   }
 
   for (const [key, value] of Object.entries(obj)) {
-    const current = path ? `${path}.${key}` : key
-    const videoField = /video|media|story|playback|hls|stream|source/i.test(key)
-
-    if (videoField) {
-      if (typeof value === 'string') {
-        debug[current] = value.slice(0, 1200)
-
-        if (isVideoUrl(value)) {
-          found.add(normalizeUrl(value))
-        }
-      } else {
-        try {
-          debug[current] = JSON.stringify(value).slice(0, 1800)
-        } catch {}
-      }
-    }
+    const current = pathName
+      ? `${pathName}.${key}`
+      : key
 
     if (typeof value === 'string') {
+      if (/video|media|story|playback|hls|stream|source/i.test(key)) {
+        debug[current] = value.slice(0, 1000)
+      }
+
       if (isVideoUrl(value)) {
         found.add(normalizeUrl(value))
       }
+
     } else if (value && typeof value === 'object') {
-      inspectObject(value, debug, found, current, depth + 1)
+      inspectObject(
+        value,
+        debug,
+        found,
+        current,
+        depth + 1
+      )
     }
   }
 
@@ -94,12 +92,10 @@ function parseVideoData(html, pins = []) {
   const videos = new Set()
   const debug = []
 
-  // Buscar URLs directamente en el HTML
-  for (const url of extractVideoUrlsFromText(html)) {
+  for (const url of extractVideoUrls(html)) {
     videos.add(url)
   }
 
-  // Revisar los pines devueltos por Pinterest
   for (const pin of pins) {
     const fields = {}
     const result = inspectObject(pin, fields)
@@ -115,36 +111,13 @@ function parseVideoData(html, pins = []) {
     })
   }
 
-  // Inspeccionar scripts que contengan JSON
-  const scripts =
-    html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)
-
-  for (const match of scripts) {
-    const content = match[1]
-
-    if (!content || content.length < 20) continue
-
-    for (const url of extractVideoUrlsFromText(content)) {
-      videos.add(url)
-    }
-
-    try {
-      const parsed = JSON.parse(content)
-      const result = inspectObject(parsed)
-
-      for (const url of result.found) {
-        videos.add(url)
-      }
-    } catch {}
-  }
-
   return {
     videos: [...videos],
     debug
   }
 }
 
-async function searchPinterestVideos(query, limit = 10) {
+async function searchPinterestVideos(query, limit = 5) {
   const sourceUrl =
     `/search/pins/?q=${encodeURIComponent(query)}&rs=typed`
 
@@ -157,19 +130,18 @@ async function searchPinterestVideos(query, limit = 10) {
   })
 
   if (!page.ok) {
-    throw new Error(`Página Pinterest HTTP ${page.status}`)
+    throw new Error(`Pinterest HTTP ${page.status}`)
   }
 
   const cookies = cookiesFrom(page)
   const html = await page.text()
+
   const csrf =
     cookies.match(/csrftoken=([^;]+)/)?.[1] || ''
 
   let pins = []
   let endpointStatus = null
 
-  // Intentar obtener los pines usando el mismo endpoint
-  // del comando .prueba. Si responde 403, seguimos con el HTML.
   try {
     const data = JSON.stringify({
       options: {
@@ -201,8 +173,7 @@ async function searchPinterestVideos(query, limit = 10) {
           'X-Pinterest-AppState': 'active',
           Referer: HOST + sourceUrl,
           Cookie: cookies
-        },
-        redirect: 'follow'
+        }
       }
     )
 
@@ -213,7 +184,7 @@ async function searchPinterestVideos(query, limit = 10) {
       pins = json?.resource_response?.data?.results || []
     }
   } catch (error) {
-    console.error('PINTEREST ENDPOINT:', error.message)
+    console.error('PINTEREST SEARCH:', error.message)
   }
 
   const parsed = parseVideoData(html, pins)
@@ -229,40 +200,48 @@ async function searchPinterestVideos(query, limit = 10) {
 }
 
 async function downloadVideo(url) {
-  // Este comando solo descarga videos MP4 directos.
-  // Los enlaces HLS M3U8 requieren otro proceso.
-  if (!/\.mp4(?:[?#]|$)/i.test(url)) {
-    return null
-  }
+  const directory = await fs.mkdtemp(
+    path.join(os.tmpdir(), 'pinterest-')
+  )
+
+  const output = path.join(directory, 'video.mp4')
 
   try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': UA,
-        Referer: 'https://www.pinterest.com/',
-        Accept: 'video/mp4,video/*,*/*;q=0.8'
-      },
-      redirect: 'follow'
-    })
+    const headers =
+      'Referer: https://www.pinterest.com/\r\n'
 
-    if (!res.ok) return null
+    await exec(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-user_agent', UA,
+        '-headers', headers,
+        '-i', url,
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        output
+      ],
+      {
+        timeout: 180000,
+        maxBuffer: 5 * 1024 * 1024
+      }
+    )
 
-    const type = res.headers.get('content-type') || ''
+    const buffer = await fs.readFile(output)
 
-    if (
-      !type.includes('video/') &&
-      !type.includes('application/octet-stream')
-    ) {
-      return null
+    if (buffer.length < 10000) {
+      throw new Error('El video descargado está vacío o incompleto.')
     }
 
-    const buffer = Buffer.from(await res.arrayBuffer())
-
-    if (buffer.length < 10000) return null
-
     return buffer
-  } catch {
-    return null
+
+  } finally {
+    await fs.rm(directory, {
+      recursive: true,
+      force: true
+    }).catch(() => {})
   }
 }
 
@@ -302,7 +281,7 @@ export default {
         .trim()
 
       if (!query) {
-        return reply('Escribe un término para buscar.')
+        return reply('Escribe qué video quieres buscar.')
       }
 
       await reply(
@@ -314,20 +293,17 @@ export default {
         limit
       )
 
-      // Modo diagnóstico
       if (jsonMode) {
-        const output = {
-          query: result.query,
-          totalPins: result.totalPins,
-          totalVideos: result.totalVideos,
-          endpointStatus: result.endpointStatus,
-          videos: result.videos,
-          debug: result.debug
-        }
-
         return reply(
           '```json\n' +
-          JSON.stringify(output, null, 2).slice(0, 25000) +
+          JSON.stringify({
+            query: result.query,
+            totalPins: result.totalPins,
+            totalVideos: result.totalVideos,
+            endpointStatus: result.endpointStatus,
+            videos: result.videos,
+            debug: result.debug
+          }, null, 2).slice(0, 25000) +
           '\n```'
         )
       }
@@ -336,39 +312,32 @@ export default {
         await react?.('❌')
 
         return reply(
-          '❌ No encontré enlaces de video en los datos públicos de Pinterest.\n\n' +
-          `📌 Pines recibidos: ${result.totalPins}\n` +
-          `🌐 Estado del endpoint: ${result.endpointStatus ?? 'No disponible'}\n\n` +
-          `Usa *.prueba1 ${query} json* para revisar los datos.`
-        )
-      }
-
-      const mp4 = result.videos.filter(
-        url => /\.mp4(?:[?#]|$)/i.test(url)
-      )
-
-      if (!mp4.length) {
-        await react?.('⚠️')
-
-        return reply(
-          `Encontré ${result.videos.length} enlaces relacionados con video, ` +
-          'pero ninguno es un MP4 directo que pueda enviar.'
+          `❌ No encontré videos.\n` +
+          `📌 Pines encontrados: ${result.totalPins}`
         )
       }
 
       const downloaded = []
 
-      for (const url of mp4) {
+      for (const url of result.videos) {
         if (downloaded.length >= limit) break
 
         await reply(
-          `⬇️ Descargando video ${downloaded.length + 1}/${Math.min(mp4.length, limit)}...`
+          `⬇️ Procesando video ${downloaded.length + 1}/${Math.min(result.videos.length, limit)}...`
         )
 
-        const buffer = await downloadVideo(url)
-
-        if (buffer) {
+        try {
+          const buffer = await downloadVideo(url)
           downloaded.push(buffer)
+        } catch (error) {
+          console.error('VIDEO DOWNLOAD:', error.message)
+
+          if (error.code === 'ENOENT') {
+            await reply(
+              '❌ FFmpeg no está instalado o no está disponible en el PATH.'
+            )
+            break
+          }
         }
 
         await delay(500)
@@ -378,7 +347,8 @@ export default {
         await react?.('❌')
 
         return reply(
-          '❌ Encontré enlaces MP4, pero no pude descargar los videos.'
+          '❌ No pude descargar ningún video.\n' +
+          'Comprueba que FFmpeg esté instalado y que el enlace siga disponible.'
         )
       }
 
@@ -406,7 +376,7 @@ export default {
       console.error('PRUEBA1 PINTEREST:', error)
 
       await reply(
-        `❌ Error en Pinterest:\n${error.message}`
+        `❌ Error:\n${error.message}`
       )
 
       await react?.('❌')
