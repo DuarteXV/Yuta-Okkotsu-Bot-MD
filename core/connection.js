@@ -15,6 +15,7 @@ import qrcode from "qrcode-terminal";
 import { log } from "./logger.js";
 import config from "../config.js";
 import { handleMessage, registerGroupCacheEvents } from "./messageHandler.js";
+import { registerMainBot } from "./subbotManager.js";
 
 function question(prompt) {
   const rl = readline.createInterface({
@@ -256,6 +257,15 @@ export async function createConnection({
       clearConnTimeout();
       connected = true;
       log.ok(`[${botLabel}] ✅ Conectado → ${sock.user?.id}`);
+
+      // Registrar el bot principal con el socket actual en cada conexión
+      // (incluye reconexiones), para que .bots y demás lo vean online.
+      if (!isSubbot) {
+        try { registerMainBot(sock, botLabel); } catch (e) {
+          log.error(`[${botLabel}] Error registrando bot principal: ${e.message}`);
+        }
+      }
+
       await flushPending();
     }
 
