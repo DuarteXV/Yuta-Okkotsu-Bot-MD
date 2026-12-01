@@ -1,3 +1,4 @@
+
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -22,9 +23,6 @@ if (!fs.existsSync(tmp)) {
   fs.mkdirSync(tmp, { recursive: true })
 }
 
-// Ponlo en false cuando termines de depurar
-const DEBUG = true
-
 const MAX_SECONDS = 10
 const MAX_STICKER_SIZE = 1000 * 1024
 const AUDIO_MIMETYPE = 'audio/ogg; codecs=opus'
@@ -33,7 +31,6 @@ const ACK_TIMEOUT_MS = 8000
 const pendingAudio = new Map()
 const PATCHED = Symbol.for('yuta.soundSticker.message134.patched')
 
-// Rutas de subida propias de canales (este Baileys no las trae)
 const CHANNEL_ROUTES = {
   'newsletter-image': '/newsletter/newsletter-image',
   'newsletter-audio': '/newsletter/newsletter-audio'
@@ -121,8 +118,6 @@ function getContext(message) {
   return null
 }
 
-// ───────────── Subida a canales (sin tocar node_modules) ─────────────
-
 let cachedPathMap = null
 
 async function getMediaPathMap() {
@@ -133,7 +128,6 @@ async function getMediaPathMap() {
     return cachedPathMap
   }
 
-  // Plan B: importar el módulo de Defaults directamente
   const file = path.join(
     process.cwd(),
     'node_modules/@whiskeysockets/baileys/lib/Defaults/index.js'
@@ -142,16 +136,15 @@ async function getMediaPathMap() {
   const mod = await import(pathToFileURL(file).href)
 
   if (!mod.MEDIA_PATH_MAP) {
-    throw new Error('No pude acceder a MEDIA_PATH_MAP en esta versión de Baileys.')
+    throw new Error(
+      'No pude acceder a MEDIA_PATH_MAP en esta versión de Baileys.'
+    )
   }
 
   cachedPathMap = mod.MEDIA_PATH_MAP
   return cachedPathMap
 }
 
-// Devuelve una función de subida que usa la ruta de canal indicada.
-// Solo se agregan claves NUEVAS al mapa, así que las subidas normales
-// del bot (chats, grupos) no se ven afectadas.
 async function makeChannelUploader(sock, targetType) {
   const map = await getMediaPathMap()
 
@@ -160,69 +153,39 @@ async function makeChannelUploader(sock, targetType) {
   }
 
   return (filePath, opts) =>
-    sock.waUploadToServer(filePath, { ...opts, mediaType: targetType })
+    sock.waUploadToServer(filePath, {
+      ...opts,
+      mediaType: targetType
+    })
 }
 
-// ───────────── Helpers de debug ─────────────
-
-function getBaileysVersion() {
-  try {
-    const p = path.join(
-      process.cwd(),
-      'node_modules/@whiskeysockets/baileys/package.json'
-    )
-    const j = JSON.parse(fs.readFileSync(p, 'utf8'))
-    return `${j.name}@${j.version}`
-  } catch {
-    return 'desconocida'
-  }
-}
-
-function describeMedia(m) {
-  if (!m) return 'null'
-
-  const len = (v) => (v == null ? 'NO' : (v.length ?? 'sí'))
-
-  return [
-    `url: ${m.url ? 'sí' : 'NO'}`,
-    `directPath: ${m.directPath ? String(m.directPath).slice(0, 48) : 'NO'}`,
-    `fileSha256: ${len(m.fileSha256)}`,
-    `fileEncSha256: ${len(m.fileEncSha256)}`,
-    `mediaKey: ${len(m.mediaKey)}`,
-    `fileLength: ${m.fileLength ?? 'NO'}`,
-    `mimetype: ${m.mimetype ?? 'NO'}`
-  ].join(' | ')
-}
-
-// Busca la etiqueta del campo 134 (varint 1074 = B2 08)
-function hasField134(buf) {
-  for (let i = 0; i < buf.length - 1; i++) {
-    if (buf[i] === 0xB2 && buf[i + 1] === 0x08) return true
-  }
-  return false
-}
-
-// Envía el mensaje y espera el ACK del servidor para saber si lo aceptó
 function sendAndWait(sock, channelId, message, messageId) {
   return new Promise((resolve) => {
     let finished = false
     let timer = null
 
-    const onAck = (node) => {
-      if (node?.attrs?.id !== messageId) return
-      finish({ error: node.attrs.error || null, attrs: node.attrs })
-    }
-
     const finish = (result) => {
       if (finished) return
       finished = true
       clearTimeout(timer)
-      try { sock.ws?.off?.('CB:ack,class:message', onAck) } catch {}
+
+      try {
+        sock.ws?.off?.('CB:ack,class:message', onAck)
+      } catch {}
+
       resolve(result)
     }
 
+    const onAck = (node) => {
+      if (node?.attrs?.id !== messageId) return
+
+      finish({
+        error: node.attrs.error || null
+      })
+    }
+
     timer = setTimeout(
-      () => finish({ error: 'timeout (sin ACK)', attrs: null }),
+      () => finish({ error: 'timeout (sin ACK)' }),
       ACK_TIMEOUT_MS
     )
 
@@ -230,11 +193,11 @@ function sendAndWait(sock, channelId, message, messageId) {
 
     sock
       .relayMessage(channelId, message, { messageId })
-      .catch((e) => finish({ error: `relay: ${e.message}`, attrs: null }))
+      .catch((e) => finish({
+        error: `relay: ${e.message}`
+      }))
   })
 }
-
-// ───────────── Parche de encode ─────────────
 
 function installAudioPatch() {
   const Message = proto.Message
@@ -455,20 +418,9 @@ async function createSoundSticker(
   channelId,
   webpBuffer,
   oggBuffer,
-  oggPath,
-  dbg,
-  plano
+  oggPath
 ) {
   installAudioPatch()
-
-  dbg(
-    `Baileys: ${getBaileysVersion()}\n` +
-    `Parche encode aplicado: ${!!proto.Message.encode[PATCHED]}\n` +
-    `Canal: ${channelId}\n` +
-    `webp: ${Math.round(webpBuffer.length / 1024)} KB | ogg: ${Math.round(oggBuffer.length / 1024)} KB\n` +
-    `Modo: ${plano ? 'CONTROL (sticker plano, sin audio)' : 'sticker con audio'}\n` +
-    `Rutas de canal: sticker → ${CHANNEL_ROUTES['newsletter-image']} | audio → ${CHANNEL_ROUTES['newsletter-audio']}`
-  )
 
   if (!sock.waUploadToServer) {
     throw new Error(
@@ -476,8 +428,10 @@ async function createSoundSticker(
     )
   }
 
-  // El sticker (webp) se sube a la ruta de imágenes de canal
-  const stickerUploader = await makeChannelUploader(sock, 'newsletter-image')
+  const stickerUploader = await makeChannelUploader(
+    sock,
+    'newsletter-image'
+  )
 
   const uploadedSticker = await prepareWAMessageMedia(
     {
@@ -492,8 +446,6 @@ async function createSoundSticker(
 
   const sticker = uploadedSticker?.stickerMessage
 
-  dbg(`🖼️ STICKER\n${describeMedia(sticker)}`)
-
   if (!sticker?.fileSha256 || !sticker?.directPath) {
     throw new Error(
       'La subida del sticker no devolvió los datos necesarios.'
@@ -506,72 +458,10 @@ async function createSoundSticker(
     .from(sticker.fileSha256)
     .toString('base64')
 
-  // Intenta enviar y devuelve si el servidor lo aceptó
-  const trySend = async (label, audioBytes) => {
-    if (audioBytes) {
-      pendingAudio.set(hash, audioBytes)
-    } else {
-      pendingAudio.delete(hash)
-    }
-
-    try {
-      const generated = generateWAMessageFromContent(
-        channelId,
-        { stickerMessage: sticker },
-        { userJid: sock.user?.id }
-      )
-
-      if (!generated?.message || !generated?.key?.id) {
-        throw new Error('No se pudo construir el mensaje.')
-      }
-
-      let encInfo = ''
-
-      try {
-        const enc = Buffer.from(
-          proto.Message.encode(generated.message).finish()
-        )
-        encInfo = `${enc.length} bytes | campo 134: ${hasField134(enc)}`
-      } catch (e) {
-        encInfo = `error: ${e.message}`
-      }
-
-      const res = await sendAndWait(
-        sock,
-        channelId,
-        generated.message,
-        generated.key.id
-      )
-
-      dbg(
-        `➡️ ${label}\n` +
-        `encode: ${encInfo}\n` +
-        `ACK: ${res.error ? `❌ ERROR ${res.error}` : '✅ aceptado'}` +
-        (res.attrs ? `\n${JSON.stringify(res.attrs)}` : '')
-      )
-
-      return { ok: !res.error, id: generated.key.id }
-
-    } finally {
-      pendingAudio.delete(hash)
-    }
-  }
-
-  // CONTROL: sticker normal sin audio
-  if (plano) {
-    const r = await trySend('CONTROL: sticker plano (sin audio)', null)
-
-    if (!r.ok) {
-      throw new Error(
-        'El canal rechazó incluso el sticker sin audio (ruta de subida, permisos del bot o del canal).'
-      )
-    }
-
-    return r.id
-  }
-
-  // El audio se sube a la ruta de audio de canal (sin cifrar)
-  const audioUploader = await makeChannelUploader(sock, 'newsletter-audio')
+  const audioUploader = await makeChannelUploader(
+    sock,
+    'newsletter-audio'
+  )
 
   const uploadedAudio = await prepareWAMessageMedia(
     {
@@ -586,8 +476,6 @@ async function createSoundSticker(
   )
 
   const audio = uploadedAudio?.audioMessage
-
-  dbg(`🔊 AUDIO (ruta de canal)\n${describeMedia(audio)}`)
 
   if (!audio?.directPath || !audio?.fileSha256) {
     throw new Error(
@@ -609,10 +497,11 @@ async function createSoundSticker(
     Math.ceil(Number(stdout.trim()) || 1)
   )
 
-  const base = {
+  const audioFields = {
     url: audio.url || undefined,
     mimetype: AUDIO_MIMETYPE,
     fileSha256: audio.fileSha256,
+    fileEncSha256: audio.fileSha256,
     fileLength: audio.fileLength,
     seconds,
     ptt: false,
@@ -620,37 +509,46 @@ async function createSoundSticker(
     waveform
   }
 
-  const variants = [
-    [
-      'VARIANTE A: audio de canal + fileEncSha256 = fileSha256',
-      { ...base, fileEncSha256: audio.fileSha256 }
-    ],
-    [
-      'VARIANTE B: audio de canal sin fileEncSha256',
-      { ...base }
-    ]
-  ]
+  const audioBytes = proto.Message.AudioMessage
+    .encode(proto.Message.AudioMessage.create(audioFields))
+    .finish()
 
-  for (const [label, fields] of variants) {
-    const audioBytes = proto.Message.AudioMessage
-      .encode(proto.Message.AudioMessage.create(fields))
-      .finish()
+  pendingAudio.set(hash, audioBytes)
 
-    const r = await trySend(label, audioBytes)
+  try {
+    const generated = generateWAMessageFromContent(
+      channelId,
+      { stickerMessage: sticker },
+      { userJid: sock.user?.id }
+    )
 
-    if (r.ok) return r.id
+    if (!generated?.message || !generated?.key?.id) {
+      throw new Error('No se pudo construir el mensaje.')
+    }
+
+    const result = await sendAndWait(
+      sock,
+      channelId,
+      generated.message,
+      generated.key.id
+    )
+
+    if (result.error) {
+      throw new Error(`WhatsApp rechazó el mensaje: ${result.error}`)
+    }
+
+    return generated.key.id
+
+  } finally {
+    pendingAudio.delete(hash)
   }
-
-  throw new Error(
-    'El servidor rechazó todas las variantes (mira el debug).'
-  )
 }
 
 export default {
   name: ['scanal'],
   description: 'Publica stickers animados con audio en canales',
   category: 'stickers',
-  ownerOnly: false,
+  ownerOnly: true,
 
   async run({ sock, from, msg, args, react, reply }) {
     const id = crypto.randomBytes(8).toString('hex')
@@ -658,27 +556,6 @@ export default {
     const input = path.join(tmp, `scanal_${id}.mp4`)
     const webpPath = path.join(tmp, `scanal_${id}.webp`)
     const oggPath = path.join(tmp, `scanal_${id}.ogg`)
-
-    const debugLines = []
-
-    const dbg = (text) => {
-      console.log('[SCANAL][DBG]', text)
-      debugLines.push(text)
-    }
-
-    const flushDebug = async () => {
-      if (!DEBUG || !debugLines.length) return
-
-      try {
-        await sock.sendMessage(
-          from,
-          { text: `🛠️ [DEBUG scanal]\n\n${debugLines.join('\n\n')}` },
-          { quoted: msg }
-        )
-      } catch (e) {
-        console.error('[SCANAL][DBG] No se pudo enviar debug:', e)
-      }
-    }
 
     try {
       await react('⏳')
@@ -691,13 +568,9 @@ export default {
 
       if (!channelUrl) {
         throw new Error(
-          'Uso: .scanal https://whatsapp.com/channel/ID  (agrega "plano" para probar sin audio)'
+          'Uso: .scanal https://whatsapp.com/channel/ID'
         )
       }
-
-      const plano = params.some(
-        arg => String(arg).toLowerCase() === 'plano'
-      )
 
       const channelCode = getChannelCode(channelUrl)
 
@@ -769,27 +642,20 @@ export default {
         metadata.id,
         converted.webp,
         converted.ogg,
-        oggPath,
-        dbg,
-        plano
+        oggPath
       )
 
       await react('✅')
 
       return reply({
         text:
-          `✅ ${plano ? 'Sticker plano' : 'Sticker con audio'} aceptado por el servidor.\n\n` +
+          `✅ Sticker animado con audio publicado correctamente.\n\n` +
           `Canal: ${metadata.name || metadata.id}\n` +
           `ID: ${messageId}`
       })
 
     } catch (error) {
       console.error('[SCANAL]', error)
-
-      dbg(
-        `💥 ERROR: ${error.message}\n` +
-        `${String(error.stack || '').split('\n').slice(1, 5).join('\n')}`
-      )
 
       await react('❌')
 
@@ -798,8 +664,6 @@ export default {
       })
 
     } finally {
-      await flushDebug()
-
       for (const file of [input, webpPath, oggPath]) {
         try {
           if (fs.existsSync(file)) {
