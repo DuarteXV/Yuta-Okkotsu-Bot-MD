@@ -4,7 +4,7 @@ import { FormData, Blob } from 'formdata-node'
 import { fileTypeFromBuffer } from 'file-type'
 import { db } from '../../database/db.js'
 
-const API_URL = 'https://cdn.dix.lat'
+const API_URL = 'https://cdn.dixhub.one'
 
 const norm = (j) => (j ? jidNormalizedUser(j) : '')
 
