@@ -1,4 +1,3 @@
-
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,7 +9,8 @@ import {
   downloadMediaMessage,
   proto,
   prepareWAMessageMedia,
-  generateWAMessageFromContent
+  generateWAMessageFromContent,
+  jidNormalizedUser
 } from '@whiskeysockets/baileys'
 
 const execFileAsync = promisify(execFile)
@@ -340,6 +340,13 @@ async function createSoundSticker(
     )
   }
 
+  // El audio se sube CIFRADO usando un jid que NO es de canal.
+  // Si se usa el jid del canal, Baileys lo sube sin cifrar y no devuelve
+  // mediaKey ni fileEncSha256, que el sticker con sonido necesita.
+  const audioUploadJid = sock.user?.id
+    ? jidNormalizedUser(sock.user.id)
+    : channelId
+
   const uploadedAudio = await prepareWAMessageMedia(
     {
       audio: oggBuffer,
@@ -348,7 +355,7 @@ async function createSoundSticker(
     },
     {
       upload: sock.waUploadToServer,
-      jid: channelId
+      jid: audioUploadJid
     }
   )
 
@@ -361,13 +368,15 @@ async function createSoundSticker(
   if (
     !audio.directPath ||
     !audio.fileSha256 ||
-    !audio.fileEncSha256
+    !audio.fileEncSha256 ||
+    !audio.mediaKey
   ) {
     throw new Error(
       'Faltan los datos esenciales de la subida del audio.'
     )
   }
 
+  // El sticker sí se sube con el jid del canal
   const uploadedSticker = await prepareWAMessageMedia(
     {
       sticker: webpBuffer,
@@ -408,7 +417,7 @@ async function createSoundSticker(
     fileLength: audio.fileLength,
     seconds,
     ptt: false,
-    mediaKey: audio.mediaKey || undefined,
+    mediaKey: audio.mediaKey,
     fileEncSha256: audio.fileEncSha256,
     directPath: audio.directPath,
     mediaKeyTimestamp: audio.mediaKeyTimestamp ||
