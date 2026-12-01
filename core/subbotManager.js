@@ -4,7 +4,6 @@ import Database from "better-sqlite3";
 import makeWASocket, {
   DisconnectReason,
   makeCacheableSignalKeyStore,
-  fetchLatestBaileysVersion,
   initAuthCreds,
   BufferJSON,
   proto,
@@ -248,7 +247,6 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
   await mkdir(sessionDir, { recursive: true });
 
   const { state, saveCreds, closeDb } = await useSQLiteAuthState(sessionDir);
-  const { version } = await fetchLatestBaileysVersion();
   const useCode = !!phoneNumber && !state.creds.registered;
 
   let sock;
@@ -272,7 +270,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
 
   try {
     sock = makeWASocket({
-      version,
+      // Sin "version": usa la que trae el fork
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
