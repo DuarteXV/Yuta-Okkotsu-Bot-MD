@@ -1,7 +1,6 @@
 import makeWASocket, {
   DisconnectReason,
   makeCacheableSignalKeyStore,
-  fetchLatestBaileysVersion,
   initAuthCreds,
   BufferJSON,
   proto,
@@ -109,19 +108,22 @@ export async function createConnection({
   isSubbot = false,
   phoneNumber = null,
   _attempt = 0,
+  _clean = false,
 } = {}) {
   await mkdir(sessionDir, { recursive: true });
 
   if (_attempt > 0) {
-    log.warn(`[${botLabel}] Limpiando base de datos de sockets antes de reconectar...`);
-    await clearSocketFiles(sessionDir);
+    // Solo limpiamos sesiones cuando la sesión está corrupta (badSession)
+    if (_clean) {
+      log.warn(`[${botLabel}] Limpiando base de datos de sockets antes de reconectar...`);
+      await clearSocketFiles(sessionDir);
+    }
     const delay = Math.min(config.reconnectDelay * _attempt, 30000);
     log.info(`[${botLabel}] Esperando ${delay / 1000}s para reconectar...`);
     await new Promise((r) => setTimeout(r, delay));
   }
 
   const { state, saveCreds } = await useSQLiteAuthState(sessionDir);
-  const { version } = await fetchLatestBaileysVersion();
 
   let useCode = false;
   let phone = phoneNumber;
@@ -187,7 +189,7 @@ export async function createConnection({
 
   try {
     sock = makeWASocket({
-      version,
+      // Sin "version": usa la que trae el fork (se actualiza sola en el repo)
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" })),
@@ -275,14 +277,21 @@ export async function createConnection({
         return;
       }
 
-      if (statusCode === DisconnectReason.badSession) {
-        log.error(`[${botLabel}] Sesión corrupta. Limpiando y reconectando...`);
-        await clearSocketFiles(sessionDir);
+      const needsClean = statusCode === DisconnectReason.badSession;
+      if (needsClean) {
+        log.error(`[${botLabel}] Sesión corrupta. Se limpiará al reconectar...`);
       }
 
       if (_attempt < config.maxReconnectAttempts) {
         log.info(`[${botLabel}] Reconectando (intento ${_attempt + 1}/${config.maxReconnectAttempts})...`);
-        createConnection({ sessionDir, botLabel, isSubbot, phoneNumber, _attempt: _attempt + 1 });
+        createConnection({
+          sessionDir,
+          botLabel,
+          isSubbot,
+          phoneNumber,
+          _attempt: _attempt + 1,
+          _clean: needsClean,
+        });
       } else {
         log.error(`[${botLabel}] Se agotaron los intentos de reconexión.`);
       }
