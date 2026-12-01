@@ -548,7 +548,7 @@ export default {
   name: ['scanal'],
   description: 'Publica stickers animados con audio en canales',
   category: 'stickers',
-  ownerOnly: true,
+  ownerOnly: false,
 
   async run({ sock, from, msg, args, react, reply }) {
     const id = crypto.randomBytes(8).toString('hex')
