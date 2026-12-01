@@ -8,7 +8,6 @@ import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
 // ─── 1. Credenciales (cópialas de la sesión abierta en el navegador) ─────────
-// Caducan: si empiezas a recibir 403 del CDN, refresca msToken y tt_chain_token.
 const COOKIES = {
   tt_csrf_token: 'SleB4J5W-bdwxZq2QUkoNNonRkJtFCOGxemY',
   tt_chain_token: 'saJx6LpHvg71mYcHmD9CDg==',
@@ -18,19 +17,15 @@ const COOKIES = {
   ttwid: '1%7ChxaFOXDJsvlBJBJ-W5gmia_-jBEWuYJFQ04IsKDBoz0%7C1796068485%7C380a88b6a21bf38a24d35e4a50ea7e20000d25c3113f2025d769b6bb6dfcfdaf',
 };
 
-// Firma anti-bot (query de #24 / del detalle). Si el detalle viene vacío, rellénalas.
-const X_BOGUS = '';
-const X_GNARLY = '';
-const X_DYNASAUR = '';
-
-// ─── 2. UA Android Chrome móvil (coherente con os=android / browser_platform) ─
-const UA = 'Mozilla/5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
-const BROWSER_VERSION = '5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+// ─── 2. UA + params ─────────────────────────────────────────────────────────
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g(9) play Build/RPXS31.Q2-58-17-7-3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 Mobile Safari/537.36';
+const BROWSER_VERSION = '5.0 (Linux; Android 11; moto g(9) play Build/RPXS31.Q2-58-17-7-3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 Mobile Safari/537.36';
 
 const BASE = 'https://www.tiktok.com';
 const REFERER = 'https://www.tiktok.com/es/';
 
-// ─── 3. Cookie jar + axios con sesión persistente ────────────────────────────
+// ─── 3. Cookie jar + axios ──────────────────────────────────────────────────
 const jar = new CookieJar();
 for (const [k, v] of Object.entries(COOKIES)) {
   jar.setCookieSync(`${k}=${v}; Domain=.tiktok.com; Path=/`, BASE);
@@ -38,11 +33,11 @@ for (const [k, v] of Object.entries(COOKIES)) {
 
 const client = axios.create({
   timeout: 30000,
-  maxRedirects: 5,
+  maxRedirects: 10,
   headers: {
     'User-Agent': UA,
     Referer: REFERER,
-    Accept: '*/*',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'es-ES,es;q=0.9',
   },
   validateStatus: (s) => s >= 200 && s < 400,
@@ -58,93 +53,13 @@ client.interceptors.response.use(async (res) => {
   const sc = res.headers['set-cookie'];
   if (sc) {
     for (const c of sc) {
-      try { await jar.setCookie(c, res.config.url || BASE); } catch { /* cookie inválida */ }
+      try { await jar.setCookie(c, res.config.url || BASE); } catch { /* inválida */ }
     }
   }
   return res;
 });
 
-// ─── 4. Parámetros (literales de #24 y del detalle) ──────────────────────────
-function feedParams(count = 9) {
-  const p = {
-    aid: '1988',
-    app_name: 'tiktok_web',
-    device_platform: 'web_mobile',
-    channel: 'tiktok_web',
-    app_language: 'es',
-    browser_language: 'es-US',
-    browser_name: 'Mozilla',
-    browser_online: 'true',
-    browser_platform: 'Linux aarch64',
-    browser_version: BROWSER_VERSION,
-    cookie_enabled: 'true',
-    coverFormat: '2',
-    data_collection_enabled: 'false',
-    device_id: '7714043591807567378',
-    focus_state: 'true',
-    from_page: 'fyp',
-    history_len: '2',
-    isNonPersonalized: 'false',
-    is_fullscreen: 'false',
-    is_new_user: 'false',
-    is_page_visible: 'true',
-    os: 'android',
-    priority_region: '',
-    pullType: '1',
-    referer: '',
-    region: 'CO',
-    root_referer: '',
-    screen_height: '915',
-    screen_width: '412',
-    tz_name: 'America/Bogota',
-    user_is_login: 'false',
-    webcast_language: 'es',
-    WebIdLastTime: '1796065742',
-    count: String(count),
-  };
-  if (X_BOGUS) p['X-Bogus'] = X_BOGUS;
-  if (X_GNARLY) p['X-Gnarly'] = X_GNARLY;
-  if (X_DYNASAUR) p['X-Dynosaur'] = X_DYNASAUR;
-  return p;
-}
-
-function detailParams(itemId) {
-  const p = {
-    itemId: String(itemId),
-    aid: '1988',
-    app_name: 'tiktok_web',
-    device_platform: 'web_mobile',
-    channel: 'tiktok_web',
-    region: 'CO',
-    priority_region: '',
-    app_language: 'es',
-    browser_language: 'es-US',
-    browser_name: 'Mozilla',
-    browser_online: 'true',
-    browser_platform: 'Linux aarch64',
-    browser_version: BROWSER_VERSION,
-    cookie_enabled: 'true',
-    screen_width: '412',
-    screen_height: '915',
-    tz_name: 'America/Bogota',
-    os: 'android',
-    referer: '',
-    root_referer: '',
-    user_is_login: 'false',
-    webcast_language: 'es',
-    is_page_visible: 'true',
-    focus_state: 'true',
-    history_len: '2',
-    from_page: 'video',
-    WebIdLastTime: '1796065742',
-  };
-  if (X_BOGUS) p['X-Bogus'] = X_BOGUS;
-  if (X_GNARLY) p['X-Gnarly'] = X_GNARLY;
-  if (X_DYNASAUR) p['X-Dynosaur'] = X_DYNASAUR;
-  return p;
-}
-
-// ─── 5. Utilidades ───────────────────────────────────────────────────────────
+// ─── 4. Utilidades ──────────────────────────────────────────────────────────
 function extractVideoId(input) {
   const s = String(input || '');
   const m =
@@ -156,27 +71,54 @@ function extractVideoId(input) {
 }
 
 async function resolveShortLink(url) {
-  const res = await client.get(url, { maxRedirects: 10, responseType: 'text' });
-  return (
-    res.request?.res?.responseUrl ||
-    res.request?._redirectable?._currentUrl ||
-    res.config?.url ||
-    url
-  );
+  try {
+    const res = await client.get(url, { responseType: 'text' });
+    return res.request?.res?.responseUrl || res.request?._redirectable?._currentUrl || url;
+  } catch {
+    return url;
+  }
 }
 
-async function resolveItem(id) {
-  // A) Endpoint de detalle: misma estructura itemInfo.itemStruct
+// Extrae itemStruct del HTML: <script id="api-data"> → videoDetail.itemInfo.itemStruct
+function parseItemFromHtml(html) {
+  const m = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) return null;
   try {
-    const { data } = await client.get(`${BASE}/api/item/detail/`, { params: detailParams(id) });
-    if (data && data.itemInfo && data.itemInfo.itemStruct) return data.itemInfo.itemStruct;
-  } catch { /* sigue al fallback */ }
+    const j = JSON.parse(m[1]);
+    return j?.videoDetail?.itemInfo?.itemStruct || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveItem(link, id) {
+  // A) HTML de la página del vídeo (funciona sin firma)
+  try {
+    const res = await client.get(link, { responseType: 'text' });
+    let it = parseItemFromHtml(res.data);
+    if (!it) {
+      // Reintento con UA móvil (con el que se verificó que existe api-data)
+      const res2 = await client.get(link, {
+        responseType: 'text',
+        headers: { 'User-Agent': MOBILE_UA },
+      });
+      it = parseItemFromHtml(res2.data);
+    }
+    if (it) return it;
+  } catch { /* sigue */ }
 
   // B) Fallback: feed recomendado (solo si el vídeo está en el feed actual)
   try {
-    const { data } = await client.get(`${BASE}/api/recommend/item_list/`, { params: feedParams(9) });
-    const list = (data && data.itemList) || [];
-    const found = list.find((i) => String(i.id) === String(id));
+    const params = {
+      aid: '1988', app_name: 'tiktok_web', device_platform: 'web_mobile',
+      channel: 'tiktok_web', count: '9', from_page: 'fyp', region: 'CO',
+      app_language: 'es', browser_language: 'es-US', cookie_enabled: 'true',
+      screen_width: '412', screen_height: '915', browser_online: 'true',
+      tz_name: 'America/Bogota', os: 'android', browser_platform: 'Linux aarch64',
+      browser_version: BROWSER_VERSION, WebIdLastTime: '1796065742',
+    };
+    const { data } = await client.get(`${BASE}/api/recommend/item_list/`, { params });
+    const found = (data?.itemList || []).find((i) => String(i.id) === String(id));
     if (found) return found;
   } catch { /* sin datos */ }
 
@@ -194,7 +136,7 @@ function videoSources(item) {
     definition: v.definition,
     playCount: item.stats && item.stats.playCount,
     downloadUrl: v.downloadAddr,
-    playUrl: urls[0] || null,
+    playUrl: urls[0] || v.playAddr || null,
     playUrlAlt: urls[2] || null,
     bitrates: (v.bitrateInfo || []).map((b) => ({
       gear: b.GearName,
@@ -213,7 +155,7 @@ async function downloadVideo(url, filePath) {
     responseType: 'stream',
     timeout: 120000,
     maxRedirects: 5,
-    headers: { Referer: REFERER },
+    headers: { Referer: REFERER, Accept: '*/*' },
   });
   await pipeline(res.data, fs.createWriteStream(filePath));
   const { size } = fs.statSync(filePath);
@@ -221,7 +163,7 @@ async function downloadVideo(url, filePath) {
   return size;
 }
 
-// ─── 6. Plugin ───────────────────────────────────────────────────────────────
+// ─── 5. Plugin ──────────────────────────────────────────────────────────────
 export default {
   name: ['ttprueba'],
   category: 'owner',
@@ -230,11 +172,11 @@ export default {
   async run({ sock, from, msg, text, reply, react }) {
     const raw = String(text || '');
     const urlMatch = raw.match(/https?:\/\/[^\s]+/);
-    if (!urlMatch) return reply('Uso: ttprueba <enlace de TikTok>');
+    if (!urlMatch) return reply('Uso: *ttprueba <enlace de TikTok>*');
 
     let tmpFile = null;
     try {
-      try { await react('⏳'); } catch { /* react opcional */ }
+      try { await react('⏳'); } catch { /* opcional */ }
 
       let link = urlMatch[0];
       let id = extractVideoId(link);
@@ -247,10 +189,10 @@ export default {
         return reply('❌ No pude extraer el ID del vídeo de ese enlace.');
       }
 
-      const item = await resolveItem(id);
+      const item = await resolveItem(link, id);
       if (!item) {
         try { await react('❌'); } catch { /* opcional */ }
-        return reply('❌ No pude obtener los datos del vídeo. Puede ser privado, estar eliminado o requerir firma (X-Bogus) actualizada.');
+        return reply('❌ No pude obtener los datos del vídeo. Puede ser privado o estar eliminado.');
       }
 
       const src = videoSources(item);
