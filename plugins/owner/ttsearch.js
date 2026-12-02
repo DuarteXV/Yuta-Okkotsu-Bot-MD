@@ -60,6 +60,12 @@ client.interceptors.response.use(async (res) => {
 });
 
 // ─── 3. Parseo de HTML ──────────────────────────────────────────────────────
+// Convierte \/ y \u002F en / para que los enlaces escapados también se detecten
+function normalizeHtml(html) {
+  if (typeof html !== 'string') return '';
+  return html.replace(/\\\//g, '/').replace(/\\u002F/gi, '/');
+}
+
 function findItemStruct(node, depth = 0) {
   if (!node || typeof node !== 'object' || depth > 12) return null;
   if (node.itemInfo && node.itemInfo.itemStruct) return node.itemInfo.itemStruct;
@@ -97,12 +103,12 @@ function parseItemFromHtml(html) {
   return null;
 }
 
-// Solo enlaces reales de vídeo: /@user/video/123 o /video/123
+// Enlaces reales de vídeo, tolerante a barras escapadas
 function extractVideoLinks(html) {
   if (typeof html !== 'string') return [];
   const ids = [];
   const seen = new Set();
-  const re = /\/(?:@[^/"]+\/)?video\/(\d{16,20})/g;
+  const re = /(?:\/|\\\/)(?:@[^/"\\]+\/)?video(?:\/|\\\/)(\d{16,20})/g;
   let m;
   while ((m = re.exec(html)) !== null) {
     if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
@@ -261,65 +267,94 @@ async function resolveMany(ids, maxNeeded, found) {
   });
 }
 
-async function searchViaHtml(keyword, maxNeeded) {
+// ─── 7. Fetch de página con estadísticas ───────────────────────────────────
+async function fetchPage(url) {
+  try {
+    const r = await client.get(url, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
+    const raw = typeof r.data === 'string' ? r.data : '';
+    return { url, status: r.status, raw, html: normalizeHtml(raw) };
+  } catch (e) {
+    return { url, status: 0, raw: '', html: '', error: String(e.message || e).slice(0, 80) };
+  }
+}
+
+function pageStat(p) {
+  const h = p.html || '';
+  return {
+    url: p.url.replace(BASE, ''),
+    status: p.status,
+    len: h.length,
+    api: h.includes('api-data'),
+    uni: h.includes('__UNIVERSAL_DATA'),
+    links: extractVideoLinks(h).length,
+    esc: (p.raw.match(/\\\/video\\\//g) || []).length,
+    bare: (h.match(/"\d{19}"/g) || []).length,
+    err: p.error || undefined,
+  };
+}
+
+function buildPages(keyword) {
   const q = encodeURIComponent(keyword);
   const slug = keyword.toLowerCase().replace(/[^a-z0-9]+/g, '');
-
   const pages = [];
   if (slug) pages.push(`${BASE}/discover/${slug}`);
   pages.push(`${BASE}/search?q=${q}`);
   if (slug) pages.push(`${BASE}/tag/${slug}`);
+  return pages;
+}
 
+async function searchViaHtml(keyword, maxNeeded) {
   const found = [];
   const tried = new Set();
-  const stats = { pages: 0, links: 0, bare: 0, resolved: 0 };
+  const stats = [];
 
-  for (const url of pages) {
+  for (const url of buildPages(keyword)) {
     if (found.length >= maxNeeded) break;
 
-    let html = '';
-    try {
-      const r = await client.get(url, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
-      html = typeof r.data === 'string' ? r.data : '';
-    } catch { continue; }
-
-    if (!html || html.length < 5000) continue;
-    stats.pages += 1;
+    const p = await fetchPage(url);
+    stats.push(pageStat(p));
+    if (!p.html || p.html.length < 5000) continue;
 
     // 1) Enlaces reales de vídeo (los que sí resuelven)
-    const links = extractVideoLinks(html).filter((id) => !tried.has(id));
+    const links = extractVideoLinks(p.html).filter((id) => !tried.has(id));
     for (const id of links) tried.add(id);
-    stats.links += links.length;
     if (links.length) await resolveMany(links, maxNeeded, found);
-
     if (found.length >= maxNeeded) break;
 
     // 2) IDs sueltos como último recurso (limitados)
-    const bare = extractBareIds(html, tried).slice(0, MAX_BARE_IDS);
+    const bare = extractBareIds(p.html, tried).slice(0, MAX_BARE_IDS);
     for (const id of bare) tried.add(id);
-    stats.bare += bare.length;
     if (bare.length) await resolveMany(bare, maxNeeded, found);
   }
 
-  stats.resolved = found.length;
   return { items: found.slice(0, maxNeeded), stats };
 }
 
 async function searchVideos(keyword) {
   const api = await searchViaApi(keyword);
-  if (api.length) return { items: api, stats: { via: 'api' } };
+  if (api.length) return { items: api, stats: [{ via: 'api', count: api.length }] };
 
   const { items, stats } = await searchViaHtml(keyword, MAX_VIDEOS);
-  if (items.length) return { items, stats: { ...stats, via: 'html' } };
+  if (items.length) return { items, stats };
 
-  throw new Error(
+  const err = new Error(
     `sin resultados para "${keyword}". API: firma X-Bogus no disponible en Node. ` +
-    `HTML: ${stats.pages} páginas, ${stats.links} enlaces de vídeo, ${stats.bare} IDs sueltos, 0 resueltos. ` +
-    'Prueba con una sola palabra (ej: goku) o añade cookies reales de tu navegador.'
+    `HTML: ${stats.map((s) => JSON.stringify(s)).join(' | ')}`
   );
+  err.stats = stats;
+  throw err;
 }
 
-// ─── 7. URLs sin marca: mejor bitrate → playAddr → downloadAddr ────────────
+async function diagnose(keyword) {
+  const out = [];
+  for (const url of buildPages(keyword)) {
+    const p = await fetchPage(url);
+    out.push(pageStat(p));
+  }
+  return out;
+}
+
+// ─── 8. URLs sin marca: mejor bitrate → playAddr → downloadAddr ────────────
 function candidateUrls(item) {
   const v = item.video || {};
   const out = [];
@@ -363,7 +398,7 @@ async function downloadVideo(urls, filePath) {
   throw lastErr || new Error('sin URL descargable');
 }
 
-// ─── 8. Plugin ──────────────────────────────────────────────────────────────
+// ─── 9. Plugin ──────────────────────────────────────────────────────────────
 export default {
   name: ['ttsearch'],
   category: 'owner',
@@ -371,7 +406,22 @@ export default {
 
   async run({ sock, from, msg, text, reply, react }) {
     const keyword = String(text || '').trim();
-    if (!keyword) return reply('Uso: .ttsearch <palabra clave>');
+    if (!keyword) {
+      return reply('Uso: .ttsearch <palabra clave>\n.ttsearch debug <palabra> para diagnóstico');
+    }
+
+    // Subcomando de diagnóstico: muestra qué recibe el servidor de cada página
+    if (keyword.startsWith('debug ')) {
+      const kw = keyword.slice(6).trim();
+      if (!kw) return reply('Uso: .ttsearch debug <palabra>');
+      try {
+        await bootstrap();
+        const stats = await diagnose(kw);
+        return reply('🔍 Diagnóstico:\n' + stats.map((s) => JSON.stringify(s)).join('\n'));
+      } catch (e) {
+        return reply('❌ ' + e.message);
+      }
+    }
 
     const temps = [];
     try {
