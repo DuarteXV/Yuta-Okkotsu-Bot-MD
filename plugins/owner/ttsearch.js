@@ -16,8 +16,8 @@ const UA_DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const UA_MOBILE = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 const BROWSER_VERSION = '5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
-const MAX_VIDEOS = 5;        // cuántos vídeos enviar
-const MAX_CANDIDATES = 60;   // cuántos IDs intentar resolver por HTML
+const MAX_VIDEOS = 5;        // cuántos vídeos enviar como máximo
+const MAX_BARE_IDS = 20;     // IDs sueltos a probar por página (último recurso)
 const CONCURRENCY = 4;       // peticiones simultáneas al resolver IDs
 
 const DEVICE_ID = String(Math.floor(Math.random() * 9e18) + 1e18).slice(0, 19);
@@ -97,24 +97,29 @@ function parseItemFromHtml(html) {
   return null;
 }
 
-// IDs candidatos: primero enlaces de vídeo, luego cualquier 19 dígitos
-function extractCandidateIds(html) {
+// Solo enlaces reales de vídeo: /@user/video/123 o /video/123
+function extractVideoLinks(html) {
   if (typeof html !== 'string') return [];
   const ids = [];
   const seen = new Set();
-  const push = (id) => {
-    if (!id || seen.has(id)) return;
-    seen.add(id);
-    ids.push(id);
-  };
-
+  const re = /\/(?:@[^/"]+\/)?video\/(\d{16,20})/g;
   let m;
-  const reLink = /\/(?:@[^/"]+\/)?video\/(\d{16,20})/g;
-  while ((m = reLink.exec(html)) !== null) push(m[1]);
+  while ((m = re.exec(html)) !== null) {
+    if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
+  }
+  return ids;
+}
 
-  const reId = /"(\d{19})"/g;
-  while ((m = reId.exec(html)) !== null) push(m[1]);
-
+// IDs sueltos de 19 dígitos (ruido: música, usuarios, web_id) — último recurso
+function extractBareIds(html, exclude = new Set()) {
+  if (typeof html !== 'string') return [];
+  const ids = [];
+  const seen = new Set(exclude);
+  const re = /"(\d{19})"/g;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
+  }
   return ids;
 }
 
@@ -148,7 +153,7 @@ async function bootstrap() {
   } catch { /* sigue */ }
 }
 
-// ─── 5. Vía 1: API de búsqueda (solo si la sesión está validada) ───────────
+// ─── 5. Vía 1: API de búsqueda ─────────────────────────────────────────────
 function searchParams(keyword) {
   return {
     WebIdLastTime: WEB_ID_LAST_TIME,
@@ -208,8 +213,7 @@ async function searchViaApi(keyword) {
   }
 }
 
-// ─── 6. Vía 2: HTML → IDs → resolver (funciona en tu servidor) ─────────────
-// Solo se cachean los aciertos: un fallo puntual no invalida el ID para siempre
+// ─── 6. Vía 2: HTML → enlaces reales → resolver ───────────────────────────
 const cacheItems = new Map();
 
 async function resolveById(id) {
@@ -233,7 +237,6 @@ async function resolveById(id) {
   return null;
 }
 
-// Ejecuta fn sobre items con concurrencia limitada, respetando el orden
 async function pool(items, limit, fn) {
   const results = new Array(items.length);
   let next = 0;
@@ -248,6 +251,16 @@ async function pool(items, limit, fn) {
   return results;
 }
 
+async function resolveMany(ids, maxNeeded, found) {
+  await pool(ids, CONCURRENCY, async (id) => {
+    if (found.length >= maxNeeded) return;
+    const it = await resolveById(id);
+    if (it && it.video && !found.some((x) => String(x.id) === String(it.id))) {
+      found.push(it);
+    }
+  });
+}
+
 async function searchViaHtml(keyword, maxNeeded) {
   const q = encodeURIComponent(keyword);
   const slug = keyword.toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -257,7 +270,13 @@ async function searchViaHtml(keyword, maxNeeded) {
   pages.push(`${BASE}/search?q=${q}`);
   if (slug) pages.push(`${BASE}/tag/${slug}`);
 
+  const found = [];
+  const tried = new Set();
+  const stats = { pages: 0, links: 0, bare: 0, resolved: 0 };
+
   for (const url of pages) {
+    if (found.length >= maxNeeded) break;
+
     let html = '';
     try {
       const r = await client.get(url, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
@@ -265,35 +284,37 @@ async function searchViaHtml(keyword, maxNeeded) {
     } catch { continue; }
 
     if (!html || html.length < 5000) continue;
+    stats.pages += 1;
 
-    const ids = extractCandidateIds(html).slice(0, MAX_CANDIDATES);
-    if (!ids.length) continue;
+    // 1) Enlaces reales de vídeo (los que sí resuelven)
+    const links = extractVideoLinks(html).filter((id) => !tried.has(id));
+    for (const id of links) tried.add(id);
+    stats.links += links.length;
+    if (links.length) await resolveMany(links, maxNeeded, found);
 
-    const found = [];
-    await pool(ids, CONCURRENCY, async (id) => {
-      if (found.length >= maxNeeded) return;
-      const it = await resolveById(id);
-      if (it && it.video && !found.some((x) => String(x.id) === String(it.id))) {
-        found.push(it);
-      }
-    });
+    if (found.length >= maxNeeded) break;
 
-    if (found.length) return found.slice(0, maxNeeded);
+    // 2) IDs sueltos como último recurso (limitados)
+    const bare = extractBareIds(html, tried).slice(0, MAX_BARE_IDS);
+    for (const id of bare) tried.add(id);
+    stats.bare += bare.length;
+    if (bare.length) await resolveMany(bare, maxNeeded, found);
   }
 
-  return [];
+  stats.resolved = found.length;
+  return { items: found.slice(0, maxNeeded), stats };
 }
 
 async function searchVideos(keyword) {
   const api = await searchViaApi(keyword);
-  if (api.length) return api;
+  if (api.length) return { items: api, stats: { via: 'api' } };
 
-  const html = await searchViaHtml(keyword, MAX_VIDEOS);
-  if (html.length) return html;
+  const { items, stats } = await searchViaHtml(keyword, MAX_VIDEOS);
+  if (items.length) return { items, stats: { ...stats, via: 'html' } };
 
   throw new Error(
-    'sin resultados. La API exige firma X-Bogus (no disponible en Node) y el HTML ' +
-    `de /discover/${keyword.toLowerCase().replace(/[^a-z0-9]+/g, '')} no trajo vídeos resolubles. ` +
+    `sin resultados para "${keyword}". API: firma X-Bogus no disponible en Node. ` +
+    `HTML: ${stats.pages} páginas, ${stats.links} enlaces de vídeo, ${stats.bare} IDs sueltos, 0 resueltos. ` +
     'Prueba con una sola palabra (ej: goku) o añade cookies reales de tu navegador.'
   );
 }
@@ -357,7 +378,7 @@ export default {
       try { await react('⏳'); } catch { /* opcional */ }
 
       await bootstrap();
-      const found = await searchVideos(keyword);
+      const { items: found } = await searchVideos(keyword);
 
       const seen = new Set();
       const items = [];
