@@ -1,4 +1,3 @@
-
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -27,6 +26,10 @@ const MAX_SECONDS = 10
 const MAX_STICKER_SIZE = 1000 * 1024
 const AUDIO_MIMETYPE = 'audio/ogg; codecs=opus'
 const ACK_TIMEOUT_MS = 8000
+
+// true  = recorta el video para llenar todo el cuadrado (sin barras, pierde un poco de los bordes)
+// false = deja el video completo y las barras quedan transparentes
+const FILL_CROP = false
 
 const pendingAudio = new Map()
 const PATCHED = Symbol.for('yuta.soundSticker.message134.patched')
@@ -310,14 +313,20 @@ async function convertVideo(input, webpPath, oggPath, duration) {
   let completed = false
 
   for (const preset of presets) {
+    const s = preset.scale
+
+    const vf = FILL_CROP
+      ? `fps=${preset.fps},scale=${s}:${s}:force_original_aspect_ratio=increase,crop=${s}:${s},format=yuva420p`
+      : `fps=${preset.fps},scale=${s}:${s}:force_original_aspect_ratio=decrease,format=rgba,pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=yuva420p`
+
     await execFileAsync('ffmpeg', [
       '-y',
       '-i', input,
       '-t', String(duration),
       '-an',
-      '-vf',
-      `fps=${preset.fps},scale=${preset.scale}:${preset.scale}:force_original_aspect_ratio=decrease,pad=${preset.scale}:${preset.scale}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+      '-vf', vf,
       '-c:v', 'libwebp',
+      '-pix_fmt', 'yuva420p',
       '-lossless', '0',
       '-q:v', String(preset.quality),
       '-compression_level', '6',
