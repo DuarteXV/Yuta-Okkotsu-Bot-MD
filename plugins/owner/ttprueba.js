@@ -7,30 +7,25 @@ import path from 'path';
 import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
-// ─── 1. Cookies (OBLIGATORIAS solo para el CDN; sin ellas el MP4 da 403) ─────
-// Valores tomados de Storage/Cookies de la sesión abierta. Caducan: si el CDN
-// devuelve 403, refresca msToken y tt_chain_token desde el navegador.
+// ─── 1. Cookies de sesión ANÓNIMA (no requieren login) ──────────────────────
+// Caducan cada pocas horas. Si el CDN da 403, refresca estas 3 desde el navegador:
+// DevTools → Application → Cookies → https://www.tiktok.com
 const COOKIES = {
-  tt_csrf_token: 'SleB4J5W-bdwxZq2QUkoNNonRkJtFCOGxemY',
   tt_chain_token: 'saJx6LpHvg71mYcHmD9CDg==',
-  tiktok_webapp_theme_source: 'light',
-  tiktok_webapp_theme: 'light',
   msToken: 'KUqEInD3Tt8gSB0Zpg08QCQPE07seB2_pVWmhAO-fxdL9HsAMn0GfXrfQ2XrUIsmy_wJdNzr5jMeTE5VYXtxO518fsCp3s4yJTmWvAAFIhxI6qhnsENvFv13FKjFcREil25KvaAOQpco3RpVxoB8XuAtFVKU_hw=',
   ttwid: '7714043591807567378',
 };
 
-// ─── 2. UA + params ─────────────────────────────────────────────────────────
+// ─── 2. UAs ─────────────────────────────────────────────────────────────────
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g(9) play Build/RPXS31.Q2-58-17-7-3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 Mobile Safari/537.36';
-const BROWSER_VERSION = '5.0 (Linux; Android 11; moto g(9) play Build/RPXS31.Q2-58-17-7-3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 Mobile Safari/537.36';
-
 const BASE = 'https://www.tiktok.com';
 const REFERER = 'https://www.tiktok.com/es/';
 
 // ─── 3. Cookie jar + axios ──────────────────────────────────────────────────
 const jar = new CookieJar();
 for (const [k, v] of Object.entries(COOKIES)) {
-  jar.setCookieSync(`${k}=${v}; Domain=.tiktok.com; Path=/`, BASE);
+  if (v) jar.setCookieSync(`${k}=${v}; Domain=.tiktok.com; Path=/`, BASE);
 }
 
 const client = axios.create({
@@ -73,14 +68,8 @@ function extractVideoId(input) {
 
 // Quita ?_r=1&_t=... y #... — con esos params TikTok sirve otra página SIN api-data
 function cleanUrl(url) {
-  try {
-    const u = new URL(url);
-    u.search = '';
-    u.hash = '';
-    return u.toString();
-  } catch {
-    return url;
-  }
+  try { const u = new URL(url); u.search = ''; u.hash = ''; return u.toString(); }
+  catch { return url; }
 }
 
 // <script id="api-data"> → videoDetail.itemInfo.itemStruct
@@ -88,12 +77,8 @@ function parseItemFromHtml(html) {
   if (typeof html !== 'string') return null;
   const m = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
   if (!m) return null;
-  try {
-    const j = JSON.parse(m[1]);
-    return j?.videoDetail?.itemInfo?.itemStruct || null;
-  } catch {
-    return null;
-  }
+  try { const j = JSON.parse(m[1]); return j?.videoDetail?.itemInfo?.itemStruct || null; }
+  catch { return null; }
 }
 
 async function fetchHtml(url, ua) {
@@ -119,7 +104,7 @@ async function resolveItem(link, id) {
     if (it) return it;
   } catch { /* sigue */ }
 
-  // B) URL canónica construida desde el ID (del enlace o de la URL final)
+  // B) URL canónica desde el ID — VERIFICADO: funciona con @_ literal
   const vid = id || extractVideoId(finalUrl);
   if (vid) {
     for (const ua of [null, MOBILE_UA]) {
@@ -127,38 +112,9 @@ async function resolveItem(link, id) {
         const r = await fetchHtml(`${BASE}/@_/video/${vid}`, ua);
         const it = parseItemFromHtml(r.html);
         if (it) return it;
-      } catch { /* siguiente intento */ }
+      } catch { /* siguiente */ }
     }
   }
-
-  // C) Fallback: feed recomendado (solo si el vídeo está en el feed actual)
-  try {
-    const params = {
-      aid: '1988',
-      app_name: 'tiktok_web',
-      device_platform: 'web_mobile',
-      channel: 'tiktok_web',
-      count: '3',
-      from_page: 'fyp',
-      region: 'CO',
-      app_language: 'es',
-      browser_language: 'es-US',
-      browser_name: 'Mozilla',
-      browser_online: 'true',
-      browser_platform: 'Linux aarch64',
-      browser_version: BROWSER_VERSION,
-      cookie_enabled: 'true',
-      screen_width: '412',
-      screen_height: '915',
-      tz_name: 'America/Bogota',
-      os: 'android',
-      device_id: '7714043591807567378',
-      WebIdLastTime: '1796065742',
-    };
-    const { data } = await client.get(`${BASE}/api/recommend/item_list/`, { params });
-    const found = (data?.itemList || []).find((i) => String(i.id) === String(vid));
-    if (found) return found;
-  } catch { /* sin datos */ }
 
   return null;
 }
@@ -172,11 +128,9 @@ function videoSources(item) {
     author: item.author && item.author.uniqueId,
     duration: v.duration,
     definition: v.definition,
-    playCount: item.stats && item.stats.playCount,
     downloadUrl: v.downloadAddr,
-    // El HTML puede traer v.playAddr (string); el feed trae PlayAddrStruct.UrlList[0]
+    // El HTML trae v.playAddr (string); el feed trae PlayAddrStruct.UrlList[0]
     playUrl: urls[0] || v.playAddr || null,
-    playUrlAlt: urls[2] || null,
     bitrates: (v.bitrateInfo || []).map((b) => ({
       gear: b.GearName,
       codec: b.CodecType,
@@ -195,11 +149,13 @@ async function downloadVideo(url, filePath) {
     timeout: 120000,
     maxRedirects: 5,
     headers: { Referer: REFERER, Accept: '*/*' },
-    // el CDN responde 403 sin cookies: lo dejamos pasar para informar del motivo
+    // 403 se deja pasar para informar del motivo real
     validateStatus: (s) => (s >= 200 && s < 400) || s === 403,
   });
   if (res.status === 403) {
-    throw new Error('CDN 403: cookies caducadas (refresca msToken y tt_chain_token)');
+    // libera la conexión antes de abortar
+    try { res.data.destroy(); } catch { /* ya cerrado */ }
+    throw new Error('CDN 403: cookies caducadas. Refresca msToken y tt_chain_token desde el navegador.');
   }
   await pipeline(res.data, fs.createWriteStream(filePath));
   const { size } = fs.statSync(filePath);
