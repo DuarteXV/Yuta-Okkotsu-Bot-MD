@@ -16,6 +16,10 @@ const UA_DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const UA_MOBILE = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 const BROWSER_VERSION = '5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
+const MAX_VIDEOS = 5;        // cuántos vídeos enviar
+const MAX_CANDIDATES = 60;   // cuántos IDs intentar resolver por HTML
+const CONCURRENCY = 4;       // peticiones simultáneas al resolver IDs
+
 const DEVICE_ID = String(Math.floor(Math.random() * 9e18) + 1e18).slice(0, 19);
 const WEB_ID_LAST_TIME = String(Math.floor(Date.now() / 1000));
 
@@ -34,8 +38,10 @@ const client = axios.create({
 });
 
 client.interceptors.request.use(async (config) => {
-  const cookie = await jar.getCookieString(config.url || BASE);
-  if (cookie) config.headers.Cookie = cookie;
+  try {
+    const cookie = await jar.getCookieString(config.url || BASE);
+    if (cookie) config.headers.Cookie = cookie;
+  } catch { /* sin cookies */ }
   return config;
 });
 
@@ -53,12 +59,11 @@ client.interceptors.response.use(async (res) => {
   return res;
 });
 
-// ─── 3. Utilidades de parseo ────────────────────────────────────────────────
-// Busca recursivamente el primer itemStruct de vídeo en un JSON
+// ─── 3. Parseo de HTML ──────────────────────────────────────────────────────
 function findItemStruct(node, depth = 0) {
   if (!node || typeof node !== 'object' || depth > 12) return null;
   if (node.itemInfo && node.itemInfo.itemStruct) return node.itemInfo.itemStruct;
-  if (node.video && (node.video.playAddr || node.video.downloadAddr) && node.id) return node;
+  if (node.video && node.id && (node.video.playAddr || node.video.downloadAddr)) return node;
   for (const k of Object.keys(node)) {
     const r = findItemStruct(node[k], depth + 1);
     if (r) return r;
@@ -66,7 +71,6 @@ function findItemStruct(node, depth = 0) {
   return null;
 }
 
-// Parser dual verificado: api-data (móvil) o __UNIVERSAL_DATA (escritorio)
 function parseItemFromHtml(html) {
   if (typeof html !== 'string') return null;
 
@@ -74,8 +78,8 @@ function parseItemFromHtml(html) {
   if (a) {
     try {
       const j = JSON.parse(a[1]);
-      const it = j && j.videoDetail && j.videoDetail.itemInfo && j.videoDetail.itemInfo.itemStruct;
-      if (it) return it;
+      const direct = j && j.videoDetail && j.videoDetail.itemInfo && j.videoDetail.itemInfo.itemStruct;
+      if (direct && direct.video) return direct;
       const alt = findItemStruct(j);
       if (alt) return alt;
     } catch { /* sigue */ }
@@ -93,18 +97,25 @@ function parseItemFromHtml(html) {
   return null;
 }
 
-// Extrae IDs de vídeo de cualquier HTML (sin inventar campos)
-function extractIdsFromHtml(html) {
-  const ids = new Set();
-  const patterns = [
-    /\/video\/(\d{17,20})/g,
-    /\/v\/(\d{17,20})/g,
-  ];
-  for (const re of patterns) {
-    let m;
-    while ((m = re.exec(html)) !== null) ids.add(m[1]);
-  }
-  return [...ids];
+// IDs candidatos: primero enlaces de vídeo, luego cualquier 19 dígitos
+function extractCandidateIds(html) {
+  if (typeof html !== 'string') return [];
+  const ids = [];
+  const seen = new Set();
+  const push = (id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
+  };
+
+  let m;
+  const reLink = /\/(?:@[^/"]+\/)?video\/(\d{16,20})/g;
+  while ((m = reLink.exec(html)) !== null) push(m[1]);
+
+  const reId = /"(\d{19})"/g;
+  while ((m = reId.exec(html)) !== null) push(m[1]);
+
+  return ids;
 }
 
 // ─── 4. Bootstrap ───────────────────────────────────────────────────────────
@@ -137,7 +148,7 @@ async function bootstrap() {
   } catch { /* sigue */ }
 }
 
-// ─── 5. Vía 1: API de búsqueda ─────────────────────────────────────────────
+// ─── 5. Vía 1: API de búsqueda (solo si la sesión está validada) ───────────
 function searchParams(keyword) {
   return {
     WebIdLastTime: WEB_ID_LAST_TIME,
@@ -150,7 +161,7 @@ function searchParams(keyword) {
     browser_platform: 'Linux aarch64',
     browser_version: BROWSER_VERSION,
     channel: 'tiktok_web',
-    count: '5',
+    count: String(MAX_VIDEOS),
     device_platform: 'web_mobile',
     device_id: DEVICE_ID,
     is_filter_search: '0',
@@ -179,16 +190,17 @@ async function searchViaApi(keyword) {
 
     if (!body || body.status_code !== 0 || !Array.isArray(body.data)) return [];
 
-    const seen = new Set();
     const items = [];
+    const seen = new Set();
     for (const entry of body.data) {
       if (entry.type !== 1 || !entry.item) continue;
       const it = entry.item;
       if (!it.id || !it.video) continue;
-      if (seen.has(String(it.id))) continue;
-      seen.add(String(it.id));
+      const id = String(it.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
       items.push(it);
-      if (items.length === 5) break;
+      if (items.length === MAX_VIDEOS) break;
     }
     return items;
   } catch {
@@ -196,9 +208,13 @@ async function searchViaApi(keyword) {
   }
 }
 
-// ─── 6. Vía 2: HTML (funciona en tu servidor, como ttprueba) ───────────────
-// Resuelve un vídeo por ID leyendo el HTML de su página
+// ─── 6. Vía 2: HTML → IDs → resolver (funciona en tu servidor) ─────────────
+// Solo se cachean los aciertos: un fallo puntual no invalida el ID para siempre
+const cacheItems = new Map();
+
 async function resolveById(id) {
+  if (cacheItems.has(id)) return cacheItems.get(id);
+
   for (const ua of [UA_DESKTOP, UA_MOBILE]) {
     try {
       const r = await client.get(`${BASE}/@_/video/${id}`, {
@@ -207,43 +223,64 @@ async function resolveById(id) {
       });
       const html = typeof r.data === 'string' ? r.data : '';
       const it = parseItemFromHtml(html);
-      if (it && it.video) return it;
+      if (it && it.video) {
+        cacheItems.set(id, it);
+        return it;
+      }
     } catch { /* siguiente UA */ }
   }
+
   return null;
 }
 
-async function searchViaHtml(keyword) {
+// Ejecuta fn sobre items con concurrencia limitada, respetando el orden
+async function pool(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = new Array(Math.min(limit, items.length)).fill(0).map(async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      try { results[i] = await fn(items[i], i); } catch { results[i] = null; }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function searchViaHtml(keyword, maxNeeded) {
   const q = encodeURIComponent(keyword);
-  // Las etiquetas no admiten espacios en la ruta: se eliminan del slug
   const slug = keyword.toLowerCase().replace(/[^a-z0-9]+/g, '');
 
-  const urls = [`${BASE}/search?q=${q}`];
-  if (slug) urls.push(`${BASE}/tag/${slug}`);
+  const pages = [];
+  if (slug) pages.push(`${BASE}/discover/${slug}`);
+  pages.push(`${BASE}/search?q=${q}`);
+  if (slug) pages.push(`${BASE}/tag/${slug}`);
 
-  for (const u of urls) {
+  for (const url of pages) {
     let html = '';
     try {
-      const r = await client.get(u, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
+      const r = await client.get(url, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
       html = typeof r.data === 'string' ? r.data : '';
     } catch { continue; }
 
-    if (!html) continue;
+    if (!html || html.length < 5000) continue;
 
-    const ids = extractIdsFromHtml(html).slice(0, 15);
+    const ids = extractCandidateIds(html).slice(0, MAX_CANDIDATES);
     if (!ids.length) continue;
 
-    const items = [];
-    const seen = new Set();
-    for (const id of ids) {
-      if (seen.has(id)) continue;
-      seen.add(id);
+    const found = [];
+    await pool(ids, CONCURRENCY, async (id) => {
+      if (found.length >= maxNeeded) return;
       const it = await resolveById(id);
-      if (it && it.video) items.push(it);
-      if (items.length === 5) break;
-    }
-    if (items.length) return items;
+      if (it && it.video && !found.some((x) => String(x.id) === String(it.id))) {
+        found.push(it);
+      }
+    });
+
+    if (found.length) return found.slice(0, maxNeeded);
   }
+
   return [];
 }
 
@@ -251,18 +288,17 @@ async function searchVideos(keyword) {
   const api = await searchViaApi(keyword);
   if (api.length) return api;
 
-  const html = await searchViaHtml(keyword);
+  const html = await searchViaHtml(keyword, MAX_VIDEOS);
   if (html.length) return html;
 
   throw new Error(
-    'sin resultados: la API de búsqueda exige la firma X-Bogus (no disponible en Node) ' +
-    'y el HTML de búsqueda no trajo IDs de vídeo.'
+    'sin resultados. La API exige firma X-Bogus (no disponible en Node) y el HTML ' +
+    `de /discover/${keyword.toLowerCase().replace(/[^a-z0-9]+/g, '')} no trajo vídeos resolubles. ` +
+    'Prueba con una sola palabra (ej: goku) o añade cookies reales de tu navegador.'
   );
 }
 
-// ─── 7. Descarga sin marca de agua ─────────────────────────────────────────
-// bitrateInfo / playAddr = reproductor, SIN marca
-// downloadAddr = botón "Descargar", CON logo → último recurso
+// ─── 7. URLs sin marca: mejor bitrate → playAddr → downloadAddr ────────────
 function candidateUrls(item) {
   const v = item.video || {};
   const out = [];
@@ -323,7 +359,6 @@ export default {
       await bootstrap();
       const found = await searchVideos(keyword);
 
-      // Deduplicar por id antes de descargar
       const seen = new Set();
       const items = [];
       for (const it of found) {
@@ -331,7 +366,7 @@ export default {
         if (seen.has(id)) continue;
         seen.add(id);
         items.push(it);
-        if (items.length === 5) break;
+        if (items.length === MAX_VIDEOS) break;
       }
 
       if (!items.length) {
@@ -346,7 +381,7 @@ export default {
         const urls = candidateUrls(item);
         if (!urls.length) { failed += 1; continue; }
 
-        const vid = item.id;
+        const vid = String(item.id);
         const tmp = path.join(os.tmpdir(), `tts_${vid}_${crypto.randomBytes(4).toString('hex')}.mp4`);
         temps.push(tmp);
 
@@ -363,6 +398,7 @@ export default {
             `🎬 @${author}`,
             desc ? desc.slice(0, 200) : '',
             `⏱ ${dur}s · ${(size / 1048576).toFixed(2)} MB`,
+            `https://www.tiktok.com/@${author}/video/${vid}`,
           ].filter(Boolean).join('\n');
 
           await sock.sendMessage(from, {
