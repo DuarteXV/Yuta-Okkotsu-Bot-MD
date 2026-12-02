@@ -7,21 +7,22 @@ import path from 'path';
 import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
-// ─── 1. Cookies semilla (literales de la sesión capturada) ──────────────────
-// El bootstrap las regenera solas; si el CDN da 403, refresca msToken/tt_chain_token.
-const COOKIES = {
-  tt_csrf_token: 'SleB4J5W-bdwxZq2QUkoNNonRkJtFCOGxemY',
-  tt_chain_token: 'saJx6LpHvg71mYcHmD9CDg==',
-  msToken: '4CbMChScc70Tr1xh9U36n27a14OQ0YcsgFg3tv900m7qm8UfTw_215RdzhKNivn4m01GpwNecnp5J8K-Q94ccWFO23uve8q-c4Ey5j1PV18MFhDOSnHLYAJ7Wg3KFeIT1svsdW4P2NjspP5mXh4uOhnXr418op6n4KP41LUuqQ==',
-  ttwid: '7714043591807567378',
-};
+// ─── 1. Configuración ───────────────────────────────────────────────────────
+// Sin cookies semilla: bootstrap() las genera en el servidor con su propia IP.
+// Si tu red bloquea la generación, pega aquí un ttwid válido (formato 1%7C...%7C...).
+const COOKIES = {};
 
-const DEBUG = true; // false cuando ya funcione
+const REGION = 'CO';   // región del feed: CO, US, MX, ES...
+const DEBUG = true;    // false cuando ya funcione
 
-// ─── 2. UAs ─────────────────────────────────────────────────────────────────
+// device_id anónimo generado una vez por proceso (NO es el de tu móvil)
+const DEVICE_ID = String(Math.floor(Math.random() * 9e18) + 1e18).slice(0, 19);
+const WEB_ID_LAST_TIME = String(Math.floor(Date.now() / 1000));
+
+// ─── 2. UAs genéricos ───────────────────────────────────────────────────────
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g(9) play Build/RPXS31.Q2-58-17-7-3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 Mobile Safari/537.36';
-const BROWSER_VERSION = '5.0 (Linux; Android 11; moto g(9) play Build/RPXS31.Q2-58-17-7-3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 Mobile Safari/537.36';
+const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+const BROWSER_VERSION = '5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
 const BASE = 'https://www.tiktok.com';
 const REFERER = 'https://www.tiktok.com/es/';
@@ -49,13 +50,19 @@ client.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Guarda set-cookie: renueva msToken / ttwid / tt_chain_token automáticamente
+// Renueva la sesión anónima por dos vías verificadas:
+//  a) set-cookie (ttwid, tt_chain_token, msToken)
+//  b) cabecera x-ms-token que TikTok devuelve en el HTML del vídeo
 client.interceptors.response.use(async (res) => {
   const sc = res.headers['set-cookie'];
   if (sc) {
     for (const c of sc) {
       try { await jar.setCookie(c, res.config.url || BASE); } catch { /* inválida */ }
     }
+  }
+  const xms = res.headers['x-ms-token'];
+  if (xms) {
+    try { await jar.setCookie(`msToken=${xms}; Domain=.tiktok.com; Path=/`, BASE); } catch { /* inválida */ }
   }
   return res;
 });
@@ -118,7 +125,7 @@ function parseItemFromHtml(html) {
 // Solo parámetros verificados en las peticiones capturadas (#12, #22)
 function feedParams() {
   return {
-    WebIdLastTime: '1796065742',
+    WebIdLastTime: WEB_ID_LAST_TIME,
     aid: '1988',
     app_language: 'es',
     app_name: 'tiktok_web',
@@ -128,9 +135,9 @@ function feedParams() {
     browser_platform: 'Linux aarch64',
     browser_version: BROWSER_VERSION,
     device_platform: 'web_mobile',
-    device_id: '7714043591807567378',
-    region: 'CO',
-    priority_region: 'CO',
+    device_id: DEVICE_ID,
+    region: REGION,
+    priority_region: REGION,
   };
 }
 
@@ -152,6 +159,7 @@ async function bootstrap(log) {
     const c = await jar.getCookieString(BASE);
     const names = c.split(';').map((x) => x.split('=')[0].trim()).filter(Boolean);
     log.push(`cookies: ${names.join(',') || 'ninguna'}`);
+    if (!names.includes('ttwid')) log.push('AVISO: sin ttwid, el CDN dará 403');
   } catch { /* nada */ }
 }
 
