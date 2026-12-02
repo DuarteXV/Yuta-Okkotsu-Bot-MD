@@ -7,14 +7,16 @@ import path from 'path';
 import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
-// ─── 1. Credenciales (cópialas de la sesión abierta en el navegador) ─────────
+// ─── 1. Cookies (OBLIGATORIAS solo para el CDN; sin ellas el MP4 da 403) ─────
+// Valores tomados de Storage/Cookies de la sesión abierta. Caducan: si el CDN
+// devuelve 403, refresca msToken y tt_chain_token desde el navegador.
 const COOKIES = {
   tt_csrf_token: 'SleB4J5W-bdwxZq2QUkoNNonRkJtFCOGxemY',
   tt_chain_token: 'saJx6LpHvg71mYcHmD9CDg==',
   tiktok_webapp_theme_source: 'light',
   tiktok_webapp_theme: 'light',
-  msToken: 'TAXgcwwfxhQN5v4yMoCZ3ac3mn4xDR82QmBQUcYK-DzEqK__QrW_AelTsTmX5DCECTRJuwFlkx3LXtJdQKtvqtZ1eJd6hl4JdZjz1utTz7l2Tdy8lRn0V92fLuGqIPe7rK_ZiNQsy8PH5Eb84u6u8huUcrujlV4=',
-  ttwid: '1%7ChxaFOXDJsvlBJBJ-W5gmia_-jBEWuYJFQ04IsKDBoz0%7C1796068485%7C380a88b6a21bf38a24d35e4a50ea7e20000d25c3113f2025d769b6bb6dfcfdaf',
+  msToken: 'KUqEInD3Tt8gSB0Zpg08QCQPE07seB2_pVWmhAO-fxdL9HsAMn0GfXrfQ2XrUIsmy_wJdNzr5jMeTE5VYXtxO518fsCp3s4yJTmWvAAFIhxI6qhnsENvFv13FKjFcREil25KvaAOQpco3RpVxoB8XuAtFVKU_hw=',
+  ttwid: '7714043591807567378',
 };
 
 // ─── 2. UA + params ─────────────────────────────────────────────────────────
@@ -38,7 +40,6 @@ const client = axios.create({
     'User-Agent': UA,
     Referer: REFERER,
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'es-ES,es;q=0.9',
   },
   validateStatus: (s) => s >= 200 && s < 400,
 });
@@ -70,8 +71,8 @@ function extractVideoId(input) {
   return m ? m[1] : null;
 }
 
-// CLAVE: quita ?_r=1&_t=... y #... — con esos params TikTok sirve otra página sin api-data
-function cleanVideoUrl(url) {
+// Quita ?_r=1&_t=... y #... — con esos params TikTok sirve otra página SIN api-data
+function cleanUrl(url) {
   try {
     const u = new URL(url);
     u.search = '';
@@ -82,17 +83,9 @@ function cleanVideoUrl(url) {
   }
 }
 
-async function resolveShortLink(url) {
-  try {
-    const res = await client.get(url, { responseType: 'text' });
-    return res.request?.res?.responseUrl || res.request?._redirectable?._currentUrl || url;
-  } catch {
-    return url;
-  }
-}
-
-// Extrae itemStruct del HTML: <script id="api-data"> → videoDetail.itemInfo.itemStruct
+// <script id="api-data"> → videoDetail.itemInfo.itemStruct
 function parseItemFromHtml(html) {
+  if (typeof html !== 'string') return null;
   const m = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
   if (!m) return null;
   try {
@@ -103,35 +96,67 @@ function parseItemFromHtml(html) {
   }
 }
 
+async function fetchHtml(url, ua) {
+  const res = await client.get(url, {
+    responseType: 'text',
+    headers: ua ? { 'User-Agent': ua } : undefined,
+  });
+  const finalUrl =
+    res.request?.res?.responseUrl ||
+    res.request?._redirectable?._currentUrl ||
+    url;
+  return { html: res.data, finalUrl };
+}
+
 async function resolveItem(link, id) {
-  // A) HTML de la página del vídeo (URL LIMPIA, sin query)
-  const cleanLink = cleanVideoUrl(link);
+  let finalUrl = link;
+
+  // A) Petición directa al enlace (axios sigue el redirect de vt.tiktok.com)
   try {
-    const res = await client.get(cleanLink, { responseType: 'text' });
-    let it = parseItemFromHtml(res.data);
-    if (!it) {
-      // Reintento con UA móvil (con el que se verificó que existe api-data)
-      const res2 = await client.get(cleanLink, {
-        responseType: 'text',
-        headers: { 'User-Agent': MOBILE_UA },
-      });
-      it = parseItemFromHtml(res2.data);
-    }
+    const r = await fetchHtml(cleanUrl(link));
+    finalUrl = r.finalUrl;
+    const it = parseItemFromHtml(r.html);
     if (it) return it;
   } catch { /* sigue */ }
 
-  // B) Fallback: feed recomendado (solo si el vídeo está en el feed actual)
+  // B) URL canónica construida desde el ID (del enlace o de la URL final)
+  const vid = id || extractVideoId(finalUrl);
+  if (vid) {
+    for (const ua of [null, MOBILE_UA]) {
+      try {
+        const r = await fetchHtml(`${BASE}/@_/video/${vid}`, ua);
+        const it = parseItemFromHtml(r.html);
+        if (it) return it;
+      } catch { /* siguiente intento */ }
+    }
+  }
+
+  // C) Fallback: feed recomendado (solo si el vídeo está en el feed actual)
   try {
     const params = {
-      aid: '1988', app_name: 'tiktok_web', device_platform: 'web_mobile',
-      channel: 'tiktok_web', count: '9', from_page: 'fyp', region: 'CO',
-      app_language: 'es', browser_language: 'es-US', cookie_enabled: 'true',
-      screen_width: '412', screen_height: '915', browser_online: 'true',
-      tz_name: 'America/Bogota', os: 'android', browser_platform: 'Linux aarch64',
-      browser_version: BROWSER_VERSION, WebIdLastTime: '1796065742',
+      aid: '1988',
+      app_name: 'tiktok_web',
+      device_platform: 'web_mobile',
+      channel: 'tiktok_web',
+      count: '3',
+      from_page: 'fyp',
+      region: 'CO',
+      app_language: 'es',
+      browser_language: 'es-US',
+      browser_name: 'Mozilla',
+      browser_online: 'true',
+      browser_platform: 'Linux aarch64',
+      browser_version: BROWSER_VERSION,
+      cookie_enabled: 'true',
+      screen_width: '412',
+      screen_height: '915',
+      tz_name: 'America/Bogota',
+      os: 'android',
+      device_id: '7714043591807567378',
+      WebIdLastTime: '1796065742',
     };
     const { data } = await client.get(`${BASE}/api/recommend/item_list/`, { params });
-    const found = (data?.itemList || []).find((i) => String(i.id) === String(id));
+    const found = (data?.itemList || []).find((i) => String(i.id) === String(vid));
     if (found) return found;
   } catch { /* sin datos */ }
 
@@ -149,7 +174,7 @@ function videoSources(item) {
     definition: v.definition,
     playCount: item.stats && item.stats.playCount,
     downloadUrl: v.downloadAddr,
-    // HTML trae v.playAddr (string); feed trae PlayAddrStruct.UrlList[0]
+    // El HTML puede traer v.playAddr (string); el feed trae PlayAddrStruct.UrlList[0]
     playUrl: urls[0] || v.playAddr || null,
     playUrlAlt: urls[2] || null,
     bitrates: (v.bitrateInfo || []).map((b) => ({
@@ -170,7 +195,12 @@ async function downloadVideo(url, filePath) {
     timeout: 120000,
     maxRedirects: 5,
     headers: { Referer: REFERER, Accept: '*/*' },
+    // el CDN responde 403 sin cookies: lo dejamos pasar para informar del motivo
+    validateStatus: (s) => (s >= 200 && s < 400) || s === 403,
   });
+  if (res.status === 403) {
+    throw new Error('CDN 403: cookies caducadas (refresca msToken y tt_chain_token)');
+  }
   await pipeline(res.data, fs.createWriteStream(filePath));
   const { size } = fs.statSync(filePath);
   if (!size) throw new Error('archivo descargado vacío');
@@ -192,16 +222,8 @@ export default {
     try {
       try { await react('⏳'); } catch { /* opcional */ }
 
-      let link = urlMatch[0];
-      let id = extractVideoId(link);
-      if (!id) {
-        link = await resolveShortLink(link);
-        id = extractVideoId(link);
-      }
-      if (!id) {
-        try { await react('❌'); } catch { /* opcional */ }
-        return reply('❌ No pude extraer el ID del vídeo de ese enlace.');
-      }
+      const link = urlMatch[0];
+      const id = extractVideoId(link);
 
       const item = await resolveItem(link, id);
       if (!item) {
@@ -216,7 +238,8 @@ export default {
         return reply('❌ Ese post no contiene vídeo descargable (¿publicación de fotos?).');
       }
 
-      tmpFile = path.join(os.tmpdir(), `tt_${id}_${crypto.randomBytes(4).toString('hex')}.mp4`);
+      const vid = src.id || id || 'video';
+      tmpFile = path.join(os.tmpdir(), `tt_${vid}_${crypto.randomBytes(4).toString('hex')}.mp4`);
 
       // Descarga con fallback: downloadAddr → playAddr
       let size;
@@ -239,7 +262,7 @@ export default {
       await sock.sendMessage(from, {
         video: { stream: fs.createReadStream(tmpFile) },
         mimetype: 'video/mp4',
-        fileName: `${id}.mp4`,
+        fileName: `${vid}.mp4`,
         caption,
       }, { quoted: msg });
 
