@@ -1,4 +1,3 @@
-
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,9 +15,42 @@ const USER_AGENT =
 
 const PAUSA_MS = 500
 const LIMIT_MB = 80
-const LONG_VIDEO_SECONDS = 1200
 
 const dormir = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/*
+ * La captura no incluye ninguna petición al CDN (dl04.yt-dl.click), así que
+ * sus cabeceras no están verificadas. Se prueban en orden y se recuerda la
+ * que devuelva 200. La URL del túnel lleva exp/sig/sec/iv, por lo que se pide
+ * una nueva si todas las variantes fallan con la misma URL.
+ */
+const VARIANTES_DESCARGA = [
+  {
+    nombre: 'referer+origin',
+    headers: {
+      Accept: '*/*',
+      'Accept-Encoding': 'identity',
+      Referer: REFERER,
+      Origin: ORIGIN,
+      'User-Agent': USER_AGENT
+    }
+  },
+  {
+    nombre: 'referer',
+    headers: {
+      Accept: '*/*',
+      'Accept-Encoding': 'identity',
+      Referer: REFERER,
+      'User-Agent': USER_AGENT
+    }
+  },
+  {
+    nombre: 'minimo',
+    headers: { Accept: '*/*', 'User-Agent': USER_AGENT }
+  }
+]
+
+let varianteGanadora = null
 
 function idDeVideo(entrada) {
   const s = String(entrada ?? '').trim()
@@ -41,17 +73,16 @@ function idDeVideo(entrada) {
 }
 
 function nombreSeguro(nombre) {
-  return String(nombre ?? 'video')
-    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 100) || 'video'
+  return (
+    String(nombre ?? 'video')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100) || 'video'
+  )
 }
 
-async function pedir(url, opciones = {}, {
-  timeout = 30000,
-  intentos = 3
-} = {}) {
+async function pedir(url, opciones = {}, { timeout = 30000, intentos = 3 } = {}) {
   let ultimoError
 
   for (let i = 0; i < intentos; i++) {
@@ -59,20 +90,13 @@ async function pedir(url, opciones = {}, {
     const timer = setTimeout(() => ctrl.abort(), timeout)
 
     try {
-      const res = await fetch(url, {
-        ...opciones,
-        signal: ctrl.signal
-      })
-
+      const res = await fetch(url, { ...opciones, signal: ctrl.signal })
       clearTimeout(timer)
 
       if (res.status === 429 || res.status >= 500) {
         ultimoError = new Error(`HTTP ${res.status}`)
         const reset = Number(res.headers.get('ratelimit-reset'))
-        const espera = reset
-          ? Math.min(reset * 1000, 15000)
-          : 1000 * 2 ** i
-
+        const espera = reset ? Math.min(reset * 1000, 15000) : 1000 * 2 ** i
         if (i < intentos - 1) await dormir(espera)
         continue
       }
@@ -81,66 +105,53 @@ async function pedir(url, opciones = {}, {
     } catch (e) {
       clearTimeout(timer)
       ultimoError = e
-
-      if (i < intentos - 1) {
-        await dormir(1200 * (i + 1))
-      }
+      if (i < intentos - 1) await dormir(1200 * (i + 1))
     }
   }
 
-  throw new Error(
-    `Falló la petición: ${ultimoError?.message ?? ultimoError}`
-  )
+  throw new Error(`Falló la petición: ${ultimoError?.message ?? ultimoError}`)
 }
 
 async function firma(videoId) {
-  const res = await pedir(
-    `${SANITY_URL}?id=${encodeURIComponent(videoId)}`,
-    {
-      method: 'GET',
-      headers: {
-        Origin: ORIGIN,
-        Referer: REFERER,
-        Accept: '*/*',
-        'Content-Type': 'application/json',
-        'User-Agent': USER_AGENT
-      }
+  const res = await pedir(`${SANITY_URL}?id=${encodeURIComponent(videoId)}`, {
+    method: 'GET',
+    headers: {
+      Origin: ORIGIN,
+      Referer: REFERER,
+      Accept: '*/*',
+      'Content-Type': 'application/json',
+      'User-Agent': USER_AGENT
     }
-  )
+  })
 
   const texto = await res.text()
 
   if (!res.ok) {
-    throw new Error(`Firma HTTP ${res.status}`)
+    throw new Error(`Firma HTTP ${res.status}: ${texto.slice(0, 160)}`)
   }
 
   let datos
-
   try {
     datos = JSON.parse(texto)
   } catch {
     throw new Error('Respuesta de firma inválida')
   }
 
-  if (!datos?.key) {
-    throw new Error('No se recibió la firma de conversión')
-  }
+  if (!datos?.key) throw new Error('No se recibió la firma de conversión')
 
   return datos.key
 }
 
-async function convertir({
-  videoId,
-  calidad = '720'
-}) {
+async function convertir({ videoId, calidad = '720' }) {
   const cuerpo = new URLSearchParams()
-
   cuerpo.append('link', `https://youtu.be/${videoId}`)
   cuerpo.append('format', 'mp4')
   cuerpo.append('audioBitrate', '128')
   cuerpo.append('videoQuality', calidad)
   cuerpo.append('filenameStyle', 'pretty')
   cuerpo.append('vCodec', 'h264')
+
+  const cuerpoStr = cuerpo.toString()
 
   for (let intento = 0; intento < 2; intento++) {
     const key = await firma(videoId)
@@ -155,14 +166,13 @@ async function convertir({
         Referer: REFERER,
         'User-Agent': USER_AGENT
       },
-      body: cuerpo.toString()
+      body: cuerpoStr
     })
 
     const texto = await res.text()
 
     if (res.ok) {
       let datos
-
       try {
         datos = JSON.parse(texto)
       } catch {
@@ -186,50 +196,23 @@ async function convertir({
       continue
     }
 
-    throw new Error(`Conversión HTTP ${res.status}`)
+    throw new Error(`Conversión HTTP ${res.status}: ${texto.slice(0, 160)}`)
   }
 
   throw new Error('No se pudo convertir el vídeo')
 }
 
-async function getSize(url) {
-  try {
-    const res = await fetch(url, {
-      method: 'HEAD',
-      signal: AbortSignal.timeout(4000)
-    })
-
-    return Number(res.headers.get('content-length')) || 0
-  } catch {
-    return 0
-  }
-}
-
-async function descargar(url, destino) {
-  const res = await pedir(
-    url,
-    {
-      method: 'GET',
-      headers: {
-        Accept: '*/*',
-        'User-Agent': USER_AGENT
-      }
-    },
-    { timeout: 120000 }
-  )
-
-  if (!res.ok || !res.body) {
-    throw new Error(`Error descargando vídeo: HTTP ${res.status}`)
-  }
-
+async function volcar(res, destino) {
   const fh = await fs.open(destino, 'w')
   const lector = res.body.getReader()
+  let bytes = 0
 
   try {
     for (;;) {
       const { done, value } = await lector.read()
       if (done) break
       await fh.write(value)
+      bytes += value.length
     }
   } catch (e) {
     await lector.cancel().catch(() => {})
@@ -238,14 +221,98 @@ async function descargar(url, destino) {
     await fh.close()
   }
 
-  return destino
+  return bytes
+}
+
+/**
+ * 2 rondas como máximo: cada ronda pide UNA conversión y prueba todas las
+ * variantes de cabeceras contra esa misma URL. Si todas fallan se reconvierte
+ * (la URL puede haberse invalidado o caducado).
+ */
+async function descargarVideo({ videoId, calidad, destino }) {
+  const orden =
+    varianteGanadora === null
+      ? VARIANTES_DESCARGA.map((_, i) => i)
+      : [
+          varianteGanadora,
+          ...VARIANTES_DESCARGA.map((_, i) => i).filter(i => i !== varianteGanadora)
+        ]
+
+  let ultimoError = null
+  let conversion = null
+
+  for (let ronda = 0; ronda < 2; ronda++) {
+    try {
+      conversion = await convertir({ videoId, calidad })
+    } catch (e) {
+      throw e
+    }
+
+    for (const idx of orden) {
+      const variante = VARIANTES_DESCARGA[idx]
+
+      let res
+      try {
+        res = await pedir(
+          conversion.url,
+          { method: 'GET', headers: variante.headers },
+          { timeout: 180000, intentos: 1 }
+        )
+      } catch (e) {
+        ultimoError = e
+        continue
+      }
+
+      const tipo = res.headers.get('content-type') || ''
+
+      if (!res.ok || !res.body || /^text\/html/i.test(tipo)) {
+        const muestra = await res.text().catch(() => '')
+        ultimoError = new Error(
+          `HTTP ${res.status}${tipo ? ` (${tipo})` : ''}` +
+            (muestra
+              ? ` · ${muestra.replace(/\s+/g, ' ').slice(0, 180)}`
+              : '')
+        )
+        continue
+      }
+
+      let bytes
+      try {
+        bytes = await volcar(res, destino)
+      } catch (e) {
+        await res.body.cancel?.().catch?.(() => {})
+        ultimoError = e
+        continue
+      }
+
+      if (!bytes) {
+        ultimoError = new Error('La descarga llegó vacía')
+        continue
+      }
+
+      if (varianteGanadora !== idx) {
+        varianteGanadora = idx
+        console.log(`[y2mate] descarga OK con la variante "${variante.nombre}"`)
+      }
+
+      return {
+        conversion,
+        bytes,
+        total: Number(res.headers.get('content-length')) || bytes
+      }
+    }
+
+    if (ronda === 0) await dormir(1000)
+  }
+
+  throw ultimoError ?? new Error('No se pudo descargar el vídeo')
 }
 
 export default {
   name: ['y2matevideo'],
   description: 'Descarga vídeos de YouTube mediante Y2mate',
-  category: 'owner',
-  ownerOnly: true,
+  category: 'dl',
+  ownerOnly: false,
 
   async run({ sock, from, msg, react, reply, text }) {
     let archivo
@@ -267,9 +334,7 @@ export default {
       }
 
       const url = partes.join(' ')
-      if (!url) {
-        return reply({ text: '✧ Ingresa un enlace de YouTube' })
-      }
+      if (!url) return reply({ text: '✧ Ingresa un enlace de YouTube' })
 
       await react('🔍')
 
@@ -277,32 +342,24 @@ export default {
 
       await react('⏳')
 
-      const conversion = await convertir({
-        videoId,
-        calidad
-      })
-
-      const titulo = nombreSeguro(
-        conversion.filename.replace(/\.mp4$/i, '')
-      )
-
-      const peso = await getSize(conversion.url)
-      const pesoMB = peso / 1024 / 1024
-
-      const caption = `> ${titulo}${peso ? ` (${pesoMB.toFixed(2)} MB)` : ''}`
-
       archivo = path.join(
         os.tmpdir(),
         `y2mate-${crypto.randomBytes(8).toString('hex')}.mp4`
       )
 
-      await descargar(conversion.url, archivo)
+      const { conversion, total } = await descargarVideo({
+        videoId,
+        calidad,
+        destino: archivo
+      })
+
+      const titulo = nombreSeguro(conversion.filename.replace(/\.mp4$/i, ''))
+      const pesoMB = total / 1024 / 1024
+
+      const caption = `> ${titulo} (${pesoMB.toFixed(2)} MB)`
 
       const buffer = await fs.readFile(archivo)
-
-      const comoDocumento = peso
-        ? pesoMB >= LIMIT_MB
-        : false
+      const comoDocumento = pesoMB >= LIMIT_MB
 
       if (comoDocumento) {
         await sock.sendMessage(
@@ -329,16 +386,11 @@ export default {
       }
 
       await react('✅')
-
     } catch (error) {
       await react('❌')
-      await reply({
-        text: `❌ Error: ${error.message}`
-      })
+      await reply({ text: `❌ Error: ${error.message}` })
     } finally {
-      if (archivo) {
-        await fs.unlink(archivo).catch(() => {})
-      }
+      if (archivo) await fs.unlink(archivo).catch(() => {})
     }
   }
 }
