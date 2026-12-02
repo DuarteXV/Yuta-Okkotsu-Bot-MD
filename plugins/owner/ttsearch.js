@@ -59,51 +59,84 @@ client.interceptors.response.use(async (res) => {
   return res;
 });
 
-// ─── 3. Parseo de HTML ──────────────────────────────────────────────────────
-// Convierte \/ y \u002F en / para que los enlaces escapados también se detecten
+// ─── 3. Normalización y parseo ──────────────────────────────────────────────
+// Solo para extraer enlaces: convierte \/ y \u002F en /
 function normalizeHtml(html) {
   if (typeof html !== 'string') return '';
   return html.replace(/\\\//g, '/').replace(/\\u002F/gi, '/');
 }
 
-function findItemStruct(node, depth = 0) {
-  if (!node || typeof node !== 'object' || depth > 12) return null;
-  if (node.itemInfo && node.itemInfo.itemStruct) return node.itemInfo.itemStruct;
-  if (node.video && node.id && (node.video.playAddr || node.video.downloadAddr)) return node;
-  for (const k of Object.keys(node)) {
-    const r = findItemStruct(node[k], depth + 1);
-    if (r) return r;
-  }
-  return null;
+function pickUrl(x) {
+  if (!x) return '';
+  if (typeof x === 'string') return x;
+  if (Array.isArray(x)) return x[0] || '';
+  if (x.url_list) return x.url_list[0] || '';
+  if (x.UrlList) return x.UrlList[0] || '';
+  return '';
 }
 
-function parseItemFromHtml(html) {
-  if (typeof html !== 'string') return null;
+// Convierte cualquier objeto de vídeo (API móvil, API escritorio, itemStruct)
+// a una forma canónica: { id, desc, author:{uniqueId}, video:{...} }
+function normalizeItem(o) {
+  if (!o || typeof o !== 'object') return null;
 
-  const a = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
-  if (a) {
-    try {
-      const j = JSON.parse(a[1]);
-      const direct = j && j.videoDetail && j.videoDetail.itemInfo && j.videoDetail.itemInfo.itemStruct;
-      if (direct && direct.video) return direct;
-      const alt = findItemStruct(j);
-      if (alt) return alt;
-    } catch { /* sigue */ }
-  }
+  let src = o;
+  if (o.itemInfo && o.itemInfo.itemStruct) src = o.itemInfo.itemStruct;
+  else if (o.itemStruct) src = o.itemStruct;
 
-  const b = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
-  if (b) {
-    try {
-      const j = JSON.parse(b[1]);
-      const it = findItemStruct(j);
-      if (it) return it;
-    } catch { /* sigue */ }
-  }
+  const v = src.video;
+  if (!v || typeof v !== 'object') return null;
 
-  return null;
+  const id = src.id || src.aweme_id || src.awemeId || src.itemId;
+  if (!id) return null;
+
+  const play = pickUrl(v.playAddr || v.play_addr);
+  const dl = pickUrl(v.downloadAddr || v.download_addr);
+  if (!play && !dl) return null;
+
+  const a = src.author || {};
+  return {
+    id: String(id),
+    desc: src.desc || '',
+    author: { uniqueId: a.uniqueId || a.unique_id || a.nickname || 'desconocido' },
+    video: {
+      playAddr: play,
+      downloadAddr: dl,
+      duration: v.duration || 0,
+      bitrateInfo: v.bitrateInfo || v.bitrate_info || [],
+    },
+  };
 }
 
-// Enlaces reales de vídeo, tolerante a barras escapadas
+// Recorre un JSON y recoge todo objeto que parezca un vídeo
+function collectItems(node, out, seen, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 16) return;
+  if (Array.isArray(node)) {
+    for (const el of node) collectItems(el, out, seen, depth + 1);
+    return;
+  }
+  const it = normalizeItem(node);
+  if (it && !seen.has(it.id)) { seen.add(it.id); out.push(it); }
+  for (const k of Object.keys(node)) collectItems(node[k], out, seen, depth + 1);
+}
+
+// Extrae ítems embebidos del HTML CRUDO (api-data o __UNIVERSAL_DATA)
+function extractItemsFromHtml(rawHtml) {
+  if (typeof rawHtml !== 'string') return [];
+  const out = [];
+  const seen = new Set();
+  const re = /<script[^>]*id="(?:__UNIVERSAL_DATA_FOR_REHYDRATION__|api-data)"[^>]*>([\s\S]*?)<\/script>/g;
+  let m;
+  while ((m = re.exec(rawHtml)) !== null) {
+    try {
+      const j = JSON.parse(m[1]);
+      collectItems(j, out, seen, 0);
+    } catch { /* JSON inválido, sigue */ }
+  }
+  return out;
+}
+
+// Enlaces reales de vídeo, tolerante a barras escapadas (HTML normalizado)
 function extractVideoLinks(html) {
   if (typeof html !== 'string') return [];
   const ids = [];
@@ -127,6 +160,18 @@ function extractBareIds(html, exclude = new Set()) {
     if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
   }
   return ids;
+}
+
+// Claves del scope, para diagnóstico (HTML crudo)
+function scopeKeys(rawHtml) {
+  if (typeof rawHtml !== 'string') return [];
+  const m = rawHtml.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) return [];
+  try {
+    const j = JSON.parse(m[1]);
+    const s = j.__DEFAULT_SCOPE__ || {};
+    return Object.keys(s).slice(0, 12);
+  } catch { return []; }
 }
 
 // ─── 4. Bootstrap ───────────────────────────────────────────────────────────
@@ -205,11 +250,9 @@ async function searchViaApi(keyword) {
     const seen = new Set();
     for (const entry of body.data) {
       if (entry.type !== 1 || !entry.item) continue;
-      const it = entry.item;
-      if (!it.id || !it.video) continue;
-      const id = String(it.id);
-      if (seen.has(id)) continue;
-      seen.add(id);
+      const it = normalizeItem(entry.item);
+      if (!it || seen.has(it.id)) continue;
+      seen.add(it.id);
       items.push(it);
       if (items.length === MAX_VIDEOS) break;
     }
@@ -219,21 +262,22 @@ async function searchViaApi(keyword) {
   }
 }
 
-// ─── 6. Vía 2: HTML → enlaces reales → resolver ───────────────────────────
+// ─── 6. Resolver vídeo por ID (HTML de su página) ──────────────────────────
 const cacheItems = new Map();
 
 async function resolveById(id) {
   if (cacheItems.has(id)) return cacheItems.get(id);
 
-  for (const ua of [UA_DESKTOP, UA_MOBILE]) {
+  for (const ua of [UA_MOBILE, UA_DESKTOP]) {
     try {
       const r = await client.get(`${BASE}/@_/video/${id}`, {
         responseType: 'text',
         headers: { 'User-Agent': ua },
       });
-      const html = typeof r.data === 'string' ? r.data : '';
-      const it = parseItemFromHtml(html);
-      if (it && it.video) {
+      const raw = typeof r.data === 'string' ? r.data : '';
+      const items = extractItemsFromHtml(raw);
+      const it = items.find((x) => x.id === String(id)) || items[0];
+      if (it) {
         cacheItems.set(id, it);
         return it;
       }
@@ -257,38 +301,42 @@ async function pool(items, limit, fn) {
   return results;
 }
 
-async function resolveMany(ids, maxNeeded, found) {
+async function resolveMany(ids, maxNeeded) {
+  const out = [];
+  if (maxNeeded <= 0) return out;
   await pool(ids, CONCURRENCY, async (id) => {
-    if (found.length >= maxNeeded) return;
+    if (out.length >= maxNeeded) return;
     const it = await resolveById(id);
-    if (it && it.video && !found.some((x) => String(x.id) === String(it.id))) {
-      found.push(it);
-    }
+    if (it && !out.some((x) => x.id === it.id)) out.push(it);
   });
+  return out;
 }
 
-// ─── 7. Fetch de página con estadísticas ───────────────────────────────────
-async function fetchPage(url) {
+// ─── 7. Vía 2: HTML → ítems embebidos → enlaces → IDs sueltos ─────────────
+async function fetchPage(url, ua) {
   try {
-    const r = await client.get(url, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
+    const r = await client.get(url, { responseType: 'text', headers: { 'User-Agent': ua } });
     const raw = typeof r.data === 'string' ? r.data : '';
-    return { url, status: r.status, raw, html: normalizeHtml(raw) };
+    return { url, ua, status: r.status, raw, html: normalizeHtml(raw) };
   } catch (e) {
-    return { url, status: 0, raw: '', html: '', error: String(e.message || e).slice(0, 80) };
+    return { url, ua, status: 0, raw: '', html: '', error: String(e.message || e).slice(0, 80) };
   }
 }
 
 function pageStat(p) {
+  const raw = p.raw || '';
   const h = p.html || '';
   return {
     url: p.url.replace(BASE, ''),
+    ua: p.ua === UA_MOBILE ? 'mobile' : 'desktop',
     status: p.status,
-    len: h.length,
-    api: h.includes('api-data'),
-    uni: h.includes('__UNIVERSAL_DATA'),
+    len: raw.length,
+    api: raw.includes('api-data'),
+    uni: raw.includes('__UNIVERSAL_DATA'),
+    items: extractItemsFromHtml(raw).length,
     links: extractVideoLinks(h).length,
-    esc: (p.raw.match(/\\\/video\\\//g) || []).length,
     bare: (h.match(/"\d{19}"/g) || []).length,
+    keys: scopeKeys(raw),
     err: p.error || undefined,
   };
 }
@@ -305,26 +353,66 @@ function buildPages(keyword) {
 
 async function searchViaHtml(keyword, maxNeeded) {
   const found = [];
+  const seen = new Set();
   const tried = new Set();
   const stats = [];
 
   for (const url of buildPages(keyword)) {
     if (found.length >= maxNeeded) break;
 
-    const p = await fetchPage(url);
-    stats.push(pageStat(p));
-    if (!p.html || p.html.length < 5000) continue;
+    // 1) Intenta con UA móvil; si no hay nada, con UA escritorio
+    let p = await fetchPage(url, UA_MOBILE);
+    let items = extractItemsFromHtml(p.raw);
+    let links = extractVideoLinks(p.html);
 
-    // 1) Enlaces reales de vídeo (los que sí resuelven)
-    const links = extractVideoLinks(p.html).filter((id) => !tried.has(id));
-    for (const id of links) tried.add(id);
-    if (links.length) await resolveMany(links, maxNeeded, found);
+    if (!items.length && !links.length) {
+      const p2 = await fetchPage(url, UA_DESKTOP);
+      const items2 = extractItemsFromHtml(p2.raw);
+      const links2 = extractVideoLinks(p2.html);
+      if (items2.length || links2.length) {
+        p = p2; items = items2; links = links2;
+      } else {
+        stats.push(pageStat(p2));
+      }
+    }
+
+    stats.push(pageStat(p));
+
+    // 2) Ítems embebidos en el scope / api-data
+    for (const it of items) {
+      if (found.length >= maxNeeded) break;
+      if (seen.has(it.id)) continue;
+      seen.add(it.id);
+      found.push(it);
+    }
     if (found.length >= maxNeeded) break;
 
-    // 2) IDs sueltos como último recurso (limitados)
+    // 3) Enlaces reales de vídeo
+    const fresh = links.filter((id) => !tried.has(id));
+    for (const id of fresh) tried.add(id);
+    if (fresh.length) {
+      const resolved = await resolveMany(fresh, maxNeeded - found.length);
+      for (const it of resolved) {
+        if (found.length >= maxNeeded) break;
+        if (seen.has(it.id)) continue;
+        seen.add(it.id);
+        found.push(it);
+      }
+    }
+    if (found.length >= maxNeeded) break;
+
+    // 4) IDs sueltos como último recurso
     const bare = extractBareIds(p.html, tried).slice(0, MAX_BARE_IDS);
     for (const id of bare) tried.add(id);
-    if (bare.length) await resolveMany(bare, maxNeeded, found);
+    if (bare.length) {
+      const resolved = await resolveMany(bare, maxNeeded - found.length);
+      for (const it of resolved) {
+        if (found.length >= maxNeeded) break;
+        if (seen.has(it.id)) continue;
+        seen.add(it.id);
+        found.push(it);
+      }
+    }
   }
 
   return { items: found.slice(0, maxNeeded), stats };
@@ -348,8 +436,12 @@ async function searchVideos(keyword) {
 async function diagnose(keyword) {
   const out = [];
   for (const url of buildPages(keyword)) {
-    const p = await fetchPage(url);
+    const p = await fetchPage(url, UA_MOBILE);
     out.push(pageStat(p));
+    if (!extractItemsFromHtml(p.raw).length && !extractVideoLinks(p.html).length) {
+      const p2 = await fetchPage(url, UA_DESKTOP);
+      out.push(pageStat(p2));
+    }
   }
   return out;
 }
@@ -359,9 +451,10 @@ function candidateUrls(item) {
   const v = item.video || {};
   const out = [];
   const brs = Array.isArray(v.bitrateInfo) ? v.bitrateInfo.slice() : [];
-  brs.sort((a, b) => (b.Bitrate || 0) - (a.Bitrate || 0));
+  brs.sort((a, b) => (b.Bitrate || b.bit_rate || 0) - (a.Bitrate || a.bit_rate || 0));
   for (const br of brs) {
-    const list = (br.PlayAddr && br.PlayAddr.UrlList) || [];
+    const pa = br.PlayAddr || br.play_addr;
+    const list = (pa && (pa.UrlList || pa.url_list)) || [];
     for (const u of list) if (u && !out.includes(u)) out.push(u);
   }
   if (v.playAddr && !out.includes(v.playAddr)) out.push(v.playAddr);
@@ -410,7 +503,7 @@ export default {
       return reply('Uso: .ttsearch <palabra clave>\n.ttsearch debug <palabra> para diagnóstico');
     }
 
-    // Subcomando de diagnóstico: muestra qué recibe el servidor de cada página
+    // Subcomando de diagnóstico
     if (keyword.startsWith('debug ')) {
       const kw = keyword.slice(6).trim();
       if (!kw) return reply('Uso: .ttsearch debug <palabra>');
@@ -433,9 +526,8 @@ export default {
       const seen = new Set();
       const items = [];
       for (const it of found) {
-        const id = String(it.id);
-        if (seen.has(id)) continue;
-        seen.add(id);
+        if (seen.has(it.id)) continue;
+        seen.add(it.id);
         items.push(it);
         if (items.length === MAX_VIDEOS) break;
       }
@@ -452,7 +544,7 @@ export default {
         const urls = candidateUrls(item);
         if (!urls.length) { failed += 1; continue; }
 
-        const vid = String(item.id);
+        const vid = item.id;
         const tmp = path.join(os.tmpdir(), `tts_${vid}_${crypto.randomBytes(4).toString('hex')}.mp4`);
         temps.push(tmp);
 
@@ -460,9 +552,9 @@ export default {
           const size = await downloadVideo(urls, tmp);
           const buffer = fs.readFileSync(tmp);
 
-          const author = item.author && item.author.uniqueId ? item.author.uniqueId : 'desconocido';
+          const author = item.author.uniqueId;
           const desc = (item.desc || '').trim();
-          const dur = item.video && item.video.duration ? item.video.duration : '?';
+          const dur = item.video.duration || '?';
 
           const caption = [
             sent === 0 ? `🔎 ${keyword}` : '',
