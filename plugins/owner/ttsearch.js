@@ -7,19 +7,28 @@ import path from 'path';
 import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
-// ─── Configuración ──────────────────────────────────────────────────────────
-const REGION = 'CO'; // CO, US, MX, ES...
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const BROWSER_VERSION = '5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+// ─── 1. Configuración ───────────────────────────────────────────────────────
+// Si el bootstrap no genera un ttwid útil (común en VPS), pega AQUÍ el valor
+// real de tu navegador: document.cookie en tiktok.com → "ttwid: 1%7Cxxxx%7C..."
+// Formato válido: 1%7C<id>%7C<timestamp>%7C<hash>. NO uses el web_id (solo números).
+const SEED_COOKIE = '';  // ejemplo: '1%7ChxaFOXDJsvlBJBJ-W5gm...%7C1796174952%7C92e0...'
+
+const REGION = 'CO';   // CO, US, MX, ES...
 const BASE = 'https://www.tiktok.com';
 const REFERER = 'https://www.tiktok.com/es/';
 
-// device_id anónimo por proceso (no identifica al usuario)
+// UA móvil genérico (TikTok sirve web_mobile en este endpoint cuando detecta móvil)
+const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+const BROWSER_VERSION = '5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+
 const DEVICE_ID = String(Math.floor(Math.random() * 9e18) + 1e18).slice(0, 19);
 const WEB_ID_LAST_TIME = String(Math.floor(Date.now() / 1000));
 
-// ─── HTTP con cookies anónimas ──────────────────────────────────────────────
+// ─── 2. Cliente con cookies anónimas ────────────────────────────────────────
 const jar = new CookieJar();
+if (SEED_COOKIE) {
+  try { jar.setCookieSync(`ttwid=${SEED_COOKIE}; Domain=.tiktok.com; Path=/`, BASE); } catch { /* inválido */ }
+}
 
 const client = axios.create({
   timeout: 30000,
@@ -27,7 +36,7 @@ const client = axios.create({
   headers: {
     'User-Agent': UA,
     Referer: REFERER,
-    Accept: 'application/json, text/plain, */*',
+    Accept: '*/*',
   },
   validateStatus: (s) => (s >= 200 && s < 400) || s === 403,
 });
@@ -38,7 +47,6 @@ client.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Renueva la sesión anónima con set-cookie y con la cabecera x-ms-token
 client.interceptors.response.use(async (res) => {
   const sc = res.headers['set-cookie'];
   if (sc) {
@@ -53,11 +61,40 @@ client.interceptors.response.use(async (res) => {
   return res;
 });
 
-async function bootstrap() {
-  try { await client.get(`${BASE}/es/`, { responseType: 'text' }); } catch { /* continúa */ }
+// ─── 3. Bootstrap: genera y valida la sesión anónima ────────────────────────
+function feedParamsBase() {
+  return {
+    WebIdLastTime: WEB_ID_LAST_TIME,
+    aid: '1988',
+    app_language: 'es',
+    app_name: 'tiktok_web',
+    browser_language: 'es-US',
+    browser_name: 'Mozilla',
+    browser_online: 'true',
+    browser_platform: 'Linux aarch64',
+    browser_version: BROWSER_VERSION,
+    device_platform: 'web_mobile',
+    device_id: DEVICE_ID,
+    region: REGION,
+    priority_region: REGION,
+  };
 }
 
-// ─── Búsqueda (endpoint verificado: /api/search/general/full/) ──────────────
+async function bootstrap() {
+  try { await client.get(`${BASE}/es/`, { responseType: 'text' }); } catch { /* sigue */ }
+  try { await client.get(`${BASE}/api/recommend/item_list/`, { params: feedParamsBase() }); } catch { /* sigue */ }
+}
+
+async function ttwidValido() {
+  const c = await jar.getCookieString(BASE);
+  const m = c.match(/ttwid=([^;]+)/);
+  if (!m) return null;
+  let v;
+  try { v = decodeURIComponent(m[1]); } catch { v = m[1]; }
+  return /^1\|[A-Za-z0-9_-]+\|\d+\|[a-f0-9]{64}$/i.test(v) ? v : null;
+}
+
+// ─── 4. Búsqueda (endpoint verificado: /api/search/general/full/) ──────────
 function searchParams(keyword) {
   return {
     WebIdLastTime: WEB_ID_LAST_TIME,
@@ -85,13 +122,31 @@ function searchParams(keyword) {
 
 async function searchVideos(keyword) {
   const res = await client.get(`${BASE}/api/search/general/full/`, { params: searchParams(keyword) });
-  const data = res.data;
-  if (!data || data.status_code !== 0 || !Array.isArray(data.data)) {
-    throw new Error(`búsqueda sin resultados (status_code=${data && data.status_code})`);
+  const ct = res.headers['content-type'] || '';
+
+  if (!/json/i.test(ct)) {
+    throw new Error(
+      `TikTok devolvió ${res.status} ${ct} (no JSON). ` +
+      `Suele ser bloqueo anti-bot a la IP del servidor o falta ttwid válido.`
+    );
   }
+  const body = res.data;
+  if (!body || typeof body !== 'object') {
+    throw new Error(`respuesta no parseable (len=${(res.data || '').toString().length})`);
+  }
+  if (body.status_code !== 0) {
+    throw new Error(
+      `status_code=${body.status_code}${body.status_msg ? ' · ' + body.status_msg : ''}` +
+      (body.status_code === 2483 ? ' → falta ttwid válido. Pon SEED_COOKIE en el plugin.' : '')
+    );
+  }
+  if (!Array.isArray(body.data)) {
+    throw new Error(`data no es array (keys=${Object.keys(body).join(',')})`);
+  }
+
   const seen = new Set();
   const items = [];
-  for (const entry of data.data) {
+  for (const entry of body.data) {
     if (entry.type !== 1 || !entry.item) continue;
     const it = entry.item;
     if (!it.id || !it.video) continue;
@@ -103,8 +158,7 @@ async function searchVideos(keyword) {
   return items;
 }
 
-// ─── URLs candidatas: mejor bitrate sin marca primero ───────────────────────
-// playAddr (reproductor) = SIN marca; downloadAddr (botón descargar) = CON logo.
+// ─── 5. URLs candidatas: mejor bitrate SIN marca primero ───────────────────
 function candidateUrls(item) {
   const v = item.video || {};
   const out = [];
@@ -148,7 +202,7 @@ async function downloadVideo(urls, filePath) {
   throw lastErr || new Error('sin URL descargable');
 }
 
-// ─── Plugin ─────────────────────────────────────────────────────────────────
+// ─── 6. Plugin ──────────────────────────────────────────────────────────────
 export default {
   name: ['ttsearch'],
   category: 'owner',
@@ -163,6 +217,16 @@ export default {
       try { await react('⏳'); } catch { /* opcional */ }
 
       await bootstrap();
+      const ttwid = await ttwidValido();
+      if (!ttwid) {
+        try { await react('❌'); } catch { /* opcional */ }
+        return reply(
+          '❌ Sin ttwid válido. TikTok exige sesión anónima y tu IP no la generó.\n\n' +
+          'Solución: abre tiktok.com en tu navegador, copia `document.cookie` → ' +
+          'el valor de `ttwid` (formato `1%7C…%7C…%7C…`), y pégalo en `SEED_COOKIE` del plugin.'
+        );
+      }
+
       const items = await searchVideos(keyword);
       if (!items.length) {
         try { await react('❌'); } catch { /* opcional */ }
@@ -203,7 +267,7 @@ export default {
           }, sent === 0 ? { quoted: msg } : undefined);
 
           sent += 1;
-          await new Promise((r) => setTimeout(r, 1200)); // pausa entre envíos
+          await new Promise((r) => setTimeout(r, 1200));
         } catch {
           failed += 1;
         } finally {
@@ -216,9 +280,7 @@ export default {
         return reply('❌ No se pudo descargar ningún vídeo.');
       }
 
-      if (failed > 0) {
-        await reply(`✅ ${sent} enviado(s). ⚠️ ${failed} sin poder descargar.`);
-      }
+      if (failed > 0) await reply(`✅ ${sent} enviado(s). ⚠️ ${failed} sin poder descargar.`);
       try { await react('✅'); } catch { /* opcional */ }
     } catch (err) {
       try { await react('❌'); } catch { /* opcional */ }
