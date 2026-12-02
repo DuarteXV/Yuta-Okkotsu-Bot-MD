@@ -3,8 +3,8 @@ import { broadcastReaccionCanal } from '../../core/subbotManager.js'
 export default {
   name: ['reactcanal'],
   description: 'Hace que todos los bots reaccionen a un mensaje de canal',
-  category: 'utils',
-  ownerOnly: false,
+  category: 'owner',
+  ownerOnly: owner,
 
   async run({ sock, args, reply, react }) {
     const [link, emoji] = args
