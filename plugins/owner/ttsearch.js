@@ -8,25 +8,25 @@ import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
 // ─── 1. Configuración ───────────────────────────────────────────────────────
-const REGION = 'CO';   // CO, US, MX, ES...
+const REGION = 'CO'; // CO, US, MX, ES...
 const BASE = 'https://www.tiktok.com';
 const REFERER = 'https://www.tiktok.com/es/';
 
-// Mismo UA desktop que ttprueba (es el que hace que TikTok cree el ttwid bueno)
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const UA_DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const UA_MOBILE = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 const BROWSER_VERSION = '5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
 const DEVICE_ID = String(Math.floor(Math.random() * 9e18) + 1e18).slice(0, 19);
 const WEB_ID_LAST_TIME = String(Math.floor(Date.now() / 1000));
 
-// ─── 2. Cliente idéntico al de ttprueba ────────────────────────────────────
+// ─── 2. Cliente con cookies ─────────────────────────────────────────────────
 const jar = new CookieJar();
 
 const client = axios.create({
   timeout: 30000,
   maxRedirects: 10,
   headers: {
-    'User-Agent': UA,
+    'User-Agent': UA_DESKTOP,
     Referer: REFERER,
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   },
@@ -39,7 +39,6 @@ client.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Captura set-cookie Y x-ms-token (esto es lo que hace funcionar ttprueba)
 client.interceptors.response.use(async (res) => {
   const sc = res.headers['set-cookie'];
   if (sc) {
@@ -54,7 +53,61 @@ client.interceptors.response.use(async (res) => {
   return res;
 });
 
-// ─── 3. Bootstrap idéntico al de ttprueba ──────────────────────────────────
+// ─── 3. Utilidades de parseo ────────────────────────────────────────────────
+// Busca recursivamente el primer itemStruct de vídeo en un JSON
+function findItemStruct(node, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 12) return null;
+  if (node.itemInfo && node.itemInfo.itemStruct) return node.itemInfo.itemStruct;
+  if (node.video && (node.video.playAddr || node.video.downloadAddr) && node.id) return node;
+  for (const k of Object.keys(node)) {
+    const r = findItemStruct(node[k], depth + 1);
+    if (r) return r;
+  }
+  return null;
+}
+
+// Parser dual verificado: api-data (móvil) o __UNIVERSAL_DATA (escritorio)
+function parseItemFromHtml(html) {
+  if (typeof html !== 'string') return null;
+
+  const a = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
+  if (a) {
+    try {
+      const j = JSON.parse(a[1]);
+      const it = j && j.videoDetail && j.videoDetail.itemInfo && j.videoDetail.itemInfo.itemStruct;
+      if (it) return it;
+      const alt = findItemStruct(j);
+      if (alt) return alt;
+    } catch { /* sigue */ }
+  }
+
+  const b = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+  if (b) {
+    try {
+      const j = JSON.parse(b[1]);
+      const it = findItemStruct(j);
+      if (it) return it;
+    } catch { /* sigue */ }
+  }
+
+  return null;
+}
+
+// Extrae IDs de vídeo de cualquier HTML (sin inventar campos)
+function extractIdsFromHtml(html) {
+  const ids = new Set();
+  const patterns = [
+    /\/video\/(\d{17,20})/g,
+    /\/v\/(\d{17,20})/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(html)) !== null) ids.add(m[1]);
+  }
+  return [...ids];
+}
+
+// ─── 4. Bootstrap ───────────────────────────────────────────────────────────
 function feedParamsBase() {
   return {
     WebIdLastTime: WEB_ID_LAST_TIME,
@@ -66,6 +119,7 @@ function feedParamsBase() {
     browser_online: 'true',
     browser_platform: 'Linux aarch64',
     browser_version: BROWSER_VERSION,
+    channel: 'tiktok_web',
     device_platform: 'web_mobile',
     device_id: DEVICE_ID,
     region: REGION,
@@ -83,22 +137,7 @@ async function bootstrap() {
   } catch { /* sigue */ }
 }
 
-// Refuerzo: visitar una página de vídeo devuelve x-ms-token fresco.
-// Es exactamente lo que hace ttprueba y lo que valida la sesión para buscar.
-async function refreshSession() {
-  try {
-    const r = await client.get(`${BASE}/api/recommend/item_list/`, {
-      params: feedParamsBase(),
-      headers: { Accept: '*/*' },
-    });
-    const id = r.data?.itemList?.[0]?.id;
-    if (id) {
-      await client.get(`${BASE}/@_/video/${id}`, { responseType: 'text' });
-    }
-  } catch { /* sigue */ }
-}
-
-// ─── 4. Búsqueda (params completos, SIN msToken en query) ──────────────────
+// ─── 5. Vía 1: API de búsqueda ─────────────────────────────────────────────
 function searchParams(keyword) {
   return {
     WebIdLastTime: WEB_ID_LAST_TIME,
@@ -124,54 +163,106 @@ function searchParams(keyword) {
   };
 }
 
-async function searchOnce(keyword) {
-  const res = await client.get(`${BASE}/api/search/general/full/`, {
-    params: searchParams(keyword),
-    headers: { Accept: '*/*' }, // literal de la petición capturada (#6)
-  });
-  const ct = res.headers['content-type'] || '';
-  const raw = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+async function searchViaApi(keyword) {
+  try {
+    const res = await client.get(`${BASE}/api/search/general/full/`, {
+      params: searchParams(keyword),
+      headers: { Accept: '*/*' },
+    });
+    const ct = res.headers['content-type'] || '';
+    if (!/json/i.test(ct)) return [];
 
-  if (!/json/i.test(ct)) return { error: `no JSON (${res.status} ${ct})` };
-  if (!raw || raw.length < 10) return { error: 'len=0 (sesión no validada)' };
+    let body;
+    try {
+      body = typeof res.data === 'string' ? JSON.parse(res.data || '{}') : res.data;
+    } catch { return []; }
 
-  let body;
-  try { body = typeof res.data === 'string' ? JSON.parse(res.data) : res.data; }
-  catch { return { error: `JSON no parseable (len=${raw.length})` }; }
+    if (!body || body.status_code !== 0 || !Array.isArray(body.data)) return [];
 
-  if (body.status_code !== 0) {
-    return { error: `status_code=${body.status_code}${body.status_msg ? ' · ' + body.status_msg : ''}` };
+    const seen = new Set();
+    const items = [];
+    for (const entry of body.data) {
+      if (entry.type !== 1 || !entry.item) continue;
+      const it = entry.item;
+      if (!it.id || !it.video) continue;
+      if (seen.has(String(it.id))) continue;
+      seen.add(String(it.id));
+      items.push(it);
+      if (items.length === 5) break;
+    }
+    return items;
+  } catch {
+    return [];
   }
-  if (!Array.isArray(body.data)) return { error: 'data no es array' };
+}
 
-  const seen = new Set();
-  const items = [];
-  for (const entry of body.data) {
-    if (entry.type !== 1 || !entry.item) continue;
-    const it = entry.item;
-    if (!it.id || !it.video) continue;
-    if (seen.has(String(it.id))) continue;
-    seen.add(String(it.id));
-    items.push(it);
-    if (items.length === 5) break;
+// ─── 6. Vía 2: HTML (funciona en tu servidor, como ttprueba) ───────────────
+// Resuelve un vídeo por ID leyendo el HTML de su página
+async function resolveById(id) {
+  for (const ua of [UA_DESKTOP, UA_MOBILE]) {
+    try {
+      const r = await client.get(`${BASE}/@_/video/${id}`, {
+        responseType: 'text',
+        headers: { 'User-Agent': ua },
+      });
+      const html = typeof r.data === 'string' ? r.data : '';
+      const it = parseItemFromHtml(html);
+      if (it && it.video) return it;
+    } catch { /* siguiente UA */ }
   }
-  return { items };
+  return null;
+}
+
+async function searchViaHtml(keyword) {
+  const q = encodeURIComponent(keyword);
+  // Las etiquetas no admiten espacios en la ruta: se eliminan del slug
+  const slug = keyword.toLowerCase().replace(/[^a-z0-9]+/g, '');
+
+  const urls = [`${BASE}/search?q=${q}`];
+  if (slug) urls.push(`${BASE}/tag/${slug}`);
+
+  for (const u of urls) {
+    let html = '';
+    try {
+      const r = await client.get(u, { responseType: 'text', headers: { 'User-Agent': UA_DESKTOP } });
+      html = typeof r.data === 'string' ? r.data : '';
+    } catch { continue; }
+
+    if (!html) continue;
+
+    const ids = extractIdsFromHtml(html).slice(0, 15);
+    if (!ids.length) continue;
+
+    const items = [];
+    const seen = new Set();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const it = await resolveById(id);
+      if (it && it.video) items.push(it);
+      if (items.length === 5) break;
+    }
+    if (items.length) return items;
+  }
+  return [];
 }
 
 async function searchVideos(keyword) {
-  // 1er intento con la sesión del bootstrap
-  let r = await searchOnce(keyword);
-  if (r.items && r.items.length) return r.items;
+  const api = await searchViaApi(keyword);
+  if (api.length) return api;
 
-  // 2º intento: refrescar sesión visitando un vídeo (genera x-ms-token nuevo)
-  await refreshSession();
-  r = await searchOnce(keyword);
-  if (r.items && r.items.length) return r.items;
+  const html = await searchViaHtml(keyword);
+  if (html.length) return html;
 
-  throw new Error(r.error || 'sin resultados');
+  throw new Error(
+    'sin resultados: la API de búsqueda exige la firma X-Bogus (no disponible en Node) ' +
+    'y el HTML de búsqueda no trajo IDs de vídeo.'
+  );
 }
 
-// ─── 5. URLs sin marca de agua: mejor bitrate → playAddr → downloadAddr ────
+// ─── 7. Descarga sin marca de agua ─────────────────────────────────────────
+// bitrateInfo / playAddr = reproductor, SIN marca
+// downloadAddr = botón "Descargar", CON logo → último recurso
 function candidateUrls(item) {
   const v = item.video || {};
   const out = [];
@@ -215,7 +306,7 @@ async function downloadVideo(urls, filePath) {
   throw lastErr || new Error('sin URL descargable');
 }
 
-// ─── 6. Plugin ──────────────────────────────────────────────────────────────
+// ─── 8. Plugin ──────────────────────────────────────────────────────────────
 export default {
   name: ['ttsearch'],
   category: 'owner',
@@ -230,7 +321,19 @@ export default {
       try { await react('⏳'); } catch { /* opcional */ }
 
       await bootstrap();
-      const items = await searchVideos(keyword);
+      const found = await searchVideos(keyword);
+
+      // Deduplicar por id antes de descargar
+      const seen = new Set();
+      const items = [];
+      for (const it of found) {
+        const id = String(it.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        items.push(it);
+        if (items.length === 5) break;
+      }
+
       if (!items.length) {
         try { await react('❌'); } catch { /* opcional */ }
         return reply(`❌ Sin resultados de vídeo para: ${keyword}`);
