@@ -4,7 +4,7 @@ export default {
   name: ['reactcanal'],
   description: 'Hace que todos los bots reaccionen a un mensaje de canal',
   category: 'owner',
-  ownerOnly: owner,
+  ownerOnly: true,
 
   async run({ sock, args, reply, react }) {
     const [link, emoji] = args
