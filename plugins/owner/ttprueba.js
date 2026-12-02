@@ -7,15 +7,16 @@ import path from 'path';
 import crypto from 'crypto';
 import { pipeline } from 'stream/promises';
 
-// ─── 1. Cookies iniciales (opcionales: el bootstrap las regenera) ────────────
-// Valores literales de la sesión capturada (Storage/Cookies y cabecera Cookie de #20).
+// ─── 1. Cookies semilla (literales de la sesión capturada) ──────────────────
+// El bootstrap las regenera solas; si el CDN da 403, refresca msToken/tt_chain_token.
 const COOKIES = {
+  tt_csrf_token: 'SleB4J5W-bdwxZq2QUkoNNonRkJtFCOGxemY',
   tt_chain_token: 'saJx6LpHvg71mYcHmD9CDg==',
-  msToken: 'KUqEInD3Tt8gSB0Zpg08QCQPE07seB2_pVWmhAO-fxdL9HsAMn0GfXrfQ2XrUIsmy_wJdNzr5jMeTE5VYXtxO518fsCp3s4yJTmWvAAFIhxI6qhnsENvFv13FKjFcREil25KvaAOQpco3RpVxoB8XuAtFVKU_hw=',
-  ttwid: '1%7ChxaFOXDJsvlBJBJ-W5gmia_-jBEWuYJFQ04IsKDBoz0%7C1796168349%7C0e37c400348df980e88ba7632dfd7f1a01ef26a30f2f515123aa21ea7cda9e6f',
+  msToken: '4CbMChScc70Tr1xh9U36n27a14OQ0YcsgFg3tv900m7qm8UfTw_215RdzhKNivn4m01GpwNecnp5J8K-Q94ccWFO23uve8q-c4Ey5j1PV18MFhDOSnHLYAJ7Wg3KFeIT1svsdW4P2NjspP5mXh4uOhnXr418op6n4KP41LUuqQ==',
+  ttwid: '7714043591807567378',
 };
 
-const DEBUG = true; // ponlo en false cuando ya funcione
+const DEBUG = true; // false cuando ya funcione
 
 // ─── 2. UAs ─────────────────────────────────────────────────────────────────
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -48,7 +49,7 @@ client.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Guarda set-cookie: así se renuevan solos msToken / ttwid / tt_chain_token
+// Guarda set-cookie: renueva msToken / ttwid / tt_chain_token automáticamente
 client.interceptors.response.use(async (res) => {
   const sc = res.headers['set-cookie'];
   if (sc) {
@@ -75,43 +76,78 @@ function cleanUrl(url) {
   catch { return url; }
 }
 
-function parseItemFromHtml(html) {
-  if (typeof html !== 'string') return null;
-  const m = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
-  if (!m) return null;
-  try { const j = JSON.parse(m[1]); return j?.videoDetail?.itemInfo?.itemStruct || null; }
-  catch { return null; }
+// Busca recursivamente el primer itemStruct de vídeo en el JSON
+function findItemStruct(node, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 12) return null;
+  if (node.itemInfo && node.itemInfo.itemStruct) return node.itemInfo.itemStruct;
+  if (node.video && (node.video.downloadAddr || node.video.playAddr) && node.id) return node;
+  for (const k of Object.keys(node)) {
+    const r = findItemStruct(node[k], depth + 1);
+    if (r) return r;
+  }
+  return null;
 }
 
-function feedParams(count = 3) {
+// Parser DUAL: api-data (variante móvil) o __UNIVERSAL_DATA_FOR_REHYDRATION__ (escritorio)
+function parseItemFromHtml(html) {
+  if (typeof html !== 'string') return null;
+
+  const a = html.match(/<script[^>]*id="api-data"[^>]*>([\s\S]*?)<\/script>/);
+  if (a) {
+    try {
+      const j = JSON.parse(a[1]);
+      const it = j?.videoDetail?.itemInfo?.itemStruct;
+      if (it) return it;
+      const alt = findItemStruct(j);
+      if (alt) return alt;
+    } catch { /* sigue */ }
+  }
+
+  const b = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+  if (b) {
+    try {
+      const j = JSON.parse(b[1]);
+      const it = findItemStruct(j);
+      if (it) return it;
+    } catch { /* sigue */ }
+  }
+
+  return null;
+}
+
+// Solo parámetros verificados en las peticiones capturadas (#12, #22)
+function feedParams() {
   return {
-    aid: '1988', app_name: 'tiktok_web', device_platform: 'web_mobile',
-    channel: 'tiktok_web', count: String(count), from_page: 'fyp', region: 'CO',
-    app_language: 'es', browser_language: 'es-US', browser_name: 'Mozilla',
-    browser_online: 'true', browser_platform: 'Linux aarch64',
-    browser_version: BROWSER_VERSION, cookie_enabled: 'true',
-    screen_width: '412', screen_height: '915', tz_name: 'America/Bogota',
-    os: 'android', device_id: '7714043591807567378', WebIdLastTime: '1796065742',
+    WebIdLastTime: '1796065742',
+    aid: '1988',
+    app_language: 'es',
+    app_name: 'tiktok_web',
+    browser_language: 'es-US',
+    browser_name: 'Mozilla',
+    browser_online: 'true',
+    browser_platform: 'Linux aarch64',
+    browser_version: BROWSER_VERSION,
+    device_platform: 'web_mobile',
+    device_id: '7714043591807567378',
+    region: 'CO',
+    priority_region: 'CO',
   };
 }
 
 // ─── 5. Bootstrap: genera/renueva la sesión anónima ─────────────────────────
 async function bootstrap(log) {
-  // 1) Home → set-cookie ttwid / tt_chain_token
   try {
     const r = await client.get(`${BASE}/es/`, { responseType: 'text' });
     const len = typeof r.data === 'string' ? r.data.length : 0;
     log.push(`bootstrap home: ${r.status} ${len}b`);
   } catch (e) { log.push(`bootstrap home ERR: ${e.message}`); }
 
-  // 2) Feed → set-cookie msToken (se renueva en cada llamada)
   try {
-    const r = await client.get(`${BASE}/api/recommend/item_list/`, { params: feedParams(3) });
+    const r = await client.get(`${BASE}/api/recommend/item_list/`, { params: feedParams() });
     const n = (r.data?.itemList || []).length;
     log.push(`bootstrap feed: ${r.status} items=${n}`);
   } catch (e) { log.push(`bootstrap feed ERR: ${e.message}`); }
 
-  // 3) Cookies resultantes (solo nombres, no valores)
   try {
     const c = await jar.getCookieString(BASE);
     const names = c.split(';').map((x) => x.split('=')[0].trim()).filter(Boolean);
@@ -130,8 +166,10 @@ async function fetchHtml(url, ua, log) {
     url;
   const html = typeof res.data === 'string' ? res.data : '';
   const hasApi = /id="api-data"/.test(html);
+  const hasUni = /id="__UNIVERSAL_DATA_FOR_REHYDRATION__"/.test(html);
+  const hasDl = html.includes('downloadAddr');
   const ct = res.headers['content-type'] || '?';
-  log.push(`html ${res.status} ${html.length}b api-data=${hasApi} ct=${ct} ua=${ua ? 'movil' : 'desktop'}`);
+  log.push(`html ${res.status} ${html.length}b api-data=${hasApi} universal=${hasUni} downloadAddr=${hasDl} ct=${ct} ua=${ua ? 'movil' : 'desktop'}`);
   return { html, finalUrl, status: res.status };
 }
 
@@ -146,8 +184,9 @@ async function resolveItem(link, id, log) {
     if (it) return it;
   } catch (e) { log.push(`html directo ERR: ${e.message}`); }
 
-  // B) URL canónica desde el ID
+  // B) URL canónica desde el ID (del enlace o de la URL final del redirect)
   const vid = id || extractVideoId(finalUrl);
+  log.push(`vid resuelto=${vid || 'ninguno'}`);
   if (vid) {
     for (const ua of [null, MOBILE_UA]) {
       try {
@@ -158,9 +197,9 @@ async function resolveItem(link, id, log) {
     }
   }
 
-  // C) Fallback: feed
+  // C) Último recurso: feed (en servidores datacenter suele devolver 0 items)
   try {
-    const r = await client.get(`${BASE}/api/recommend/item_list/`, { params: feedParams(9) });
+    const r = await client.get(`${BASE}/api/recommend/item_list/`, { params: feedParams() });
     const list = r.data?.itemList || [];
     log.push(`fallback feed: ${r.status} items=${list.length}`);
     const found = list.find((i) => String(i.id) === String(vid));
@@ -189,13 +228,20 @@ async function downloadVideo(url, filePath, log) {
     timeout: 120000,
     maxRedirects: 5,
     headers: { Referer: REFERER, Accept: '*/*' },
-    validateStatus: (s) => (s >= 200 && s < 400) || s === 403,
   });
-  log.push(`cdn: ${res.status} ${res.headers['content-type'] || '?'}`);
+  const ct = res.headers['content-type'] || '?';
+  log.push(`cdn: ${res.status} ${ct}`);
+
   if (res.status === 403) {
     try { res.data.destroy(); } catch { /* ya cerrado */ }
     throw new Error('CDN 403 (cookies caducadas o IP bloqueada)');
   }
+  // El CDN bloquea con 200/403 text/html: no escribir HTML como .mp4
+  if (!/video|octet-stream/i.test(ct)) {
+    try { res.data.destroy(); } catch { /* ya cerrado */ }
+    throw new Error(`CDN devolvió ${ct} en vez de vídeo`);
+  }
+
   await pipeline(res.data, fs.createWriteStream(filePath));
   const { size } = fs.statSync(filePath);
   if (!size) throw new Error('archivo descargado vacío');
@@ -250,6 +296,7 @@ export default {
         size = await downloadVideo(videoUrl, tmpFile, log);
       } catch (e) {
         log.push(`descarga1 ERR: ${e.message}`);
+        await bootstrap(log); // renueva cookies antes de reintentar
         if (src.playUrl && src.playUrl !== videoUrl) {
           size = await downloadVideo(src.playUrl, tmpFile, log);
         } else {
@@ -263,8 +310,11 @@ export default {
         `⏱ ${src.duration || '?'}s · ${(size / 1048576).toFixed(2)} MB`,
       ].filter(Boolean).join('\n');
 
+      // Buffer: evita que el unlink del finally borre el archivo antes de leerlo
+      const buffer = fs.readFileSync(tmpFile);
+
       await sock.sendMessage(from, {
-        video: { stream: fs.createReadStream(tmpFile) },
+        video: buffer,
         mimetype: 'video/mp4',
         fileName: `${vid}.mp4`,
         caption,
