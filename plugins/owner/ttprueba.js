@@ -70,6 +70,18 @@ function extractVideoId(input) {
   return m ? m[1] : null;
 }
 
+// CLAVE: quita ?_r=1&_t=... y #... — con esos params TikTok sirve otra página sin api-data
+function cleanVideoUrl(url) {
+  try {
+    const u = new URL(url);
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
 async function resolveShortLink(url) {
   try {
     const res = await client.get(url, { responseType: 'text' });
@@ -92,13 +104,14 @@ function parseItemFromHtml(html) {
 }
 
 async function resolveItem(link, id) {
-  // A) HTML de la página del vídeo (funciona sin firma)
+  // A) HTML de la página del vídeo (URL LIMPIA, sin query)
+  const cleanLink = cleanVideoUrl(link);
   try {
-    const res = await client.get(link, { responseType: 'text' });
+    const res = await client.get(cleanLink, { responseType: 'text' });
     let it = parseItemFromHtml(res.data);
     if (!it) {
       // Reintento con UA móvil (con el que se verificó que existe api-data)
-      const res2 = await client.get(link, {
+      const res2 = await client.get(cleanLink, {
         responseType: 'text',
         headers: { 'User-Agent': MOBILE_UA },
       });
@@ -136,6 +149,7 @@ function videoSources(item) {
     definition: v.definition,
     playCount: item.stats && item.stats.playCount,
     downloadUrl: v.downloadAddr,
+    // HTML trae v.playAddr (string); feed trae PlayAddrStruct.UrlList[0]
     playUrl: urls[0] || v.playAddr || null,
     playUrlAlt: urls[2] || null,
     bitrates: (v.bitrateInfo || []).map((b) => ({
@@ -203,7 +217,18 @@ export default {
       }
 
       tmpFile = path.join(os.tmpdir(), `tt_${id}_${crypto.randomBytes(4).toString('hex')}.mp4`);
-      const size = await downloadVideo(videoUrl, tmpFile);
+
+      // Descarga con fallback: downloadAddr → playAddr
+      let size;
+      try {
+        size = await downloadVideo(videoUrl, tmpFile);
+      } catch (e) {
+        if (src.playUrl && src.playUrl !== videoUrl) {
+          size = await downloadVideo(src.playUrl, tmpFile);
+        } else {
+          throw e;
+        }
+      }
 
       const caption = [
         `🎬 @${src.author || 'desconocido'}`,
