@@ -45,14 +45,25 @@ export const log = {
 
   message() {},
 
-  cmdExec({ cmdName, sender, success, ms, botLabel = "MAIN" }) {
+  cmdExec({ cmdName, sender, success, ms, botLabel = "MAIN", groupName = "", groupJid = "" }) {
     const numero = sender?.split("@")[0] || sender || "";
     const estado = success ? chalk.greenBright.bold("EXITOSO") : chalk.red.bold("FALLIDO");
+
+    let lineaChat;
+    if (groupJid) {
+      const nombre = groupName && groupName !== groupJid ? groupName : "(sin nombre)";
+      lineaChat =
+        chalk.white("  Grupo    ") + chalk.hex("#FFD54F")(nombre) +
+        chalk.gray("  ·  ") + chalk.hex("#80DEEA")(groupJid) + "\n";
+    } else {
+      lineaChat = chalk.white("  Chat     ") + chalk.gray("Privado") + "\n";
+    }
 
     console.log(
       chalk.hex("#00E5FF")(`▸ ${ts()}`) + chalk.gray("  ·  ") + chalk.hex("#E040FB").bold(botLabel) + "\n" +
       chalk.white("  Comando  ") + chalk.hex("#7B2FBE").bold(`.${cmdName}`) + "\n" +
       chalk.white("  Usuario  ") + chalk.greenBright(`+${numero}`) + "\n" +
+      lineaChat +
       chalk.white("  Estado   ") + estado + chalk.gray(`  ·  ${ms}ms`) + "\n" +
       chalk.gray("  " + "·".repeat(50))
     );
