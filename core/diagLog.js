@@ -23,6 +23,13 @@ function writeLine(text) {
   } catch {}
 }
 
+function isUndecryptable(m) {
+  const jid = m.key?.remoteJid;
+  if (!jid || jid === "status@broadcast" || jid.endsWith("@newsletter")) return false;
+  if (m.message || m.key?.fromMe) return false;
+  return m.messageStubType === 2 || m.messageStubType === "CIPHERTEXT";
+}
+
 export function trackSocket(sock, label) {
   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
     if (connection === "open") {
@@ -37,15 +44,15 @@ export function trackSocket(sock, label) {
 
   sock.ev.on("messages.upsert", ({ messages }) => {
     for (const m of messages) {
-      const jid = m.key?.remoteJid;
-      if (!jid || jid === "status@broadcast" || m.message || m.key?.fromMe) continue;
+      if (!isUndecryptable(m)) continue;
 
+      const jid = m.key.remoteJid;
       const map = (globalThis.__undec ||= new Map());
       const key = `${label}|${jid}`;
       const e = map.get(key) || { n: 0, last: 0, stub: "" };
       e.n++;
       e.last = Date.now();
-      e.stub = `${m.messageStubType ?? "?"} ${(m.messageStubParameters || []).join(" ").slice(0, 80)}`;
+      e.stub = (m.messageStubParameters || []).join(" ").slice(0, 80);
       map.set(key, e);
 
       const t = lastWrite.get(key) || 0;
