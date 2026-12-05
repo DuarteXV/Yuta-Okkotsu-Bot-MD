@@ -49,16 +49,24 @@ export function trackSocket(sock, label) {
       const jid = m.key.remoteJid;
       const map = (globalThis.__undec ||= new Map());
       const key = `${label}|${jid}`;
-      const e = map.get(key) || { n: 0, last: 0, stub: "" };
+      const e = map.get(key) || { n: 0, last: 0, stub: "", name: "", looking: false };
       e.n++;
       e.last = Date.now();
       e.stub = (m.messageStubParameters || []).join(" ").slice(0, 80);
       map.set(key, e);
 
+      if (!e.name && !e.looking && jid.endsWith("@g.us")) {
+        e.looking = true;
+        sock.groupMetadata(jid)
+          .then((md) => { e.name = md?.subject || ""; })
+          .catch(() => {})
+          .finally(() => { e.looking = false; });
+      }
+
       const t = lastWrite.get(key) || 0;
       if (Date.now() - t > 300_000) {
         lastWrite.set(key, Date.now());
-        writeLine(`${label} | SIN DESCIFRAR ${jid} | ${e.stub}`);
+        writeLine(`${label} | SIN DESCIFRAR ${e.name || jid} | ${e.stub}`);
       }
     }
   });
