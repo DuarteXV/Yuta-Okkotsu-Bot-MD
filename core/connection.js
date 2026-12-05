@@ -14,7 +14,7 @@ import fs from "fs";
 import qrcode from "qrcode-terminal";
 import { log } from "./logger.js";
 import config from "../config.js";
-import { handleMessage, registerGroupCacheEvents } from "./messageHandler.js";
+import { handleMessage, registerGroupCacheEvents, getCachedGroupMeta } from "./messageHandler.js";
 import { registerMainBot } from "./subbotManager.js";
 
 function question(prompt) {
@@ -84,6 +84,7 @@ export async function useSQLiteAuthState(sessionDir) {
       },
     },
     saveCreds: () => writeData(creds, "creds"),
+    closeDb: () => { try { authDb.close(); } catch {} },
   };
 }
 
@@ -124,7 +125,7 @@ export async function createConnection({
     await new Promise((r) => setTimeout(r, delay));
   }
 
-  const { state, saveCreds } = await useSQLiteAuthState(sessionDir);
+  const { state, saveCreds, closeDb } = await useSQLiteAuthState(sessionDir);
 
   let useCode = false;
   let phone = phoneNumber;
@@ -210,13 +211,12 @@ export async function createConnection({
         const cached = msgStore.get(cacheKey);
         return cached?.message || undefined;
       },
+      cachedGroupMetadata: async (jid) => getCachedGroupMeta(jid),
     });
   } catch (e) {
+    try { closeDb(); } catch {}
     log.error(`[${botLabel}] Error al crear socket: ${e.message}`);
-    if (_attempt < config.maxReconnectAttempts) {
-      return createConnection({ sessionDir, botLabel, isSubbot, phoneNumber, _attempt: _attempt + 1 });
-    }
-    return;
+    return createConnection({ sessionDir, botLabel, isSubbot, phoneNumber, _attempt: _attempt + 1 });
   }
 
   sock.sessionDir = sessionDir;
@@ -256,6 +256,7 @@ export async function createConnection({
     if (connection === "open") {
       clearConnTimeout();
       connected = true;
+      _attempt = 0;
       log.ok(`[${botLabel}] ✅ Conectado → ${sock.user?.id}`);
 
       // Registrar el bot principal con el socket actual en cada conexión
@@ -277,6 +278,8 @@ export async function createConnection({
 
       log.warn(`[${botLabel}] ❌ Conexión cerrada → código: ${statusCode} | ${errorMsg}`);
 
+      try { closeDb(); } catch {}
+
       if (statusCode === DisconnectReason.loggedOut) {
         log.error(`[${botLabel}] Sesión cerrada (loggedOut). Elimina el archivo "auth.db" dentro de la carpeta "${path.basename(sessionDir)}" y reinicia.`);
         return;
@@ -292,19 +295,15 @@ export async function createConnection({
         log.error(`[${botLabel}] Sesión corrupta. Se limpiará al reconectar...`);
       }
 
-      if (_attempt < config.maxReconnectAttempts) {
-        log.info(`[${botLabel}] Reconectando (intento ${_attempt + 1}/${config.maxReconnectAttempts})...`);
-        createConnection({
-          sessionDir,
-          botLabel,
-          isSubbot,
-          phoneNumber,
-          _attempt: _attempt + 1,
-          _clean: needsClean,
-        });
-      } else {
-        log.error(`[${botLabel}] Se agotaron los intentos de reconexión.`);
-      }
+      log.info(`[${botLabel}] Reconectando (intento ${_attempt + 1})...`);
+      createConnection({
+        sessionDir,
+        botLabel,
+        isSubbot,
+        phoneNumber,
+        _attempt: _attempt + 1,
+        _clean: needsClean,
+      });
     }
   });
 
@@ -331,7 +330,7 @@ export async function createConnection({
 
       if (!connected) {
         pendingMessages.push({ msg, label: botLabel });
-        return;
+        continue;
       }
 
       handleMessage(sock, msg, botLabel).catch((e) =>
