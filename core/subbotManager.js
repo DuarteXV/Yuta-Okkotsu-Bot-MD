@@ -12,20 +12,19 @@ import pino from "pino";
 import { mkdir } from "fs/promises";
 import { log } from "./logger.js";
 import { db } from "../database/db.js";
-import { handleMessage, registerGroupCacheEvents } from "./messageHandler.js";
+import { handleMessage, registerGroupCacheEvents, getCachedGroupMeta } from "./messageHandler.js";
 
 const SUBBOTS_DIR = "./sessions/subbots";
 if (!fs.existsSync(SUBBOTS_DIR)) fs.mkdirSync(SUBBOTS_DIR, { recursive: true });
 
 export const activeBots = new Map();
 const sockets = new Map();
+const pendingStarts = new Set();
 let mainSock = null;
 
 const logger = pino({ level: "silent" });
 const PAIRING_TIMEOUT_MS = 60_000;
 
-// Lock en memoria para evitar que varios bots/subbots respondan
-// el mismo comando (ej: setprimary/delprimary) por duplicado.
 const claimedCmds = new Set();
 
 export function claimOnce(msgId) {
@@ -202,6 +201,7 @@ export function updateBotStatus(id, data) {
 }
 
 export function removeSubbot(id) {
+  pendingStarts.delete(id);
   const entry = sockets.get(id);
   if (entry) {
     try { entry.closeDb?.(); } catch {}
@@ -243,16 +243,53 @@ function handleSockExit(id) {
   }
 }
 
+function scheduleStart(id, sessionDir, attempt, delay) {
+  if (pendingStarts.has(id)) return;
+  pendingStarts.add(id);
+  setTimeout(() => {
+    if (sockets.has(id) || !fs.existsSync(sessionDir)) {
+      pendingStarts.delete(id);
+      return;
+    }
+    startSubbotConnection(id, sessionDir, null, null, attempt)
+      .catch((e) => log.error(`[${id}] Error al reconectar: ${e.message}`))
+      .finally(() => pendingStarts.delete(id));
+  }, delay);
+}
+
 async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode = null, _attempt = 0) {
   await mkdir(sessionDir, { recursive: true });
 
   const { state, saveCreds, closeDb } = await useSQLiteAuthState(sessionDir);
   const useCode = !!phoneNumber && !state.creds.registered;
 
+  let attempt = _attempt;
   let sock;
   let connected = false;
   let pendingMessages = [];
   let pairingTimer = null;
+
+  const msgStore = new Map();
+  const MAX_STORE_SIZE = 500;
+
+  function cacheMessage(m) {
+    if (!m?.key?.id) return;
+    msgStore.set(`${m.key.remoteJid}:${m.key.id}`, m);
+    if (msgStore.size > MAX_STORE_SIZE) {
+      msgStore.delete(msgStore.keys().next().value);
+    }
+  }
+
+  const retryStore = new Map();
+  const msgRetryCounterCache = {
+    get: (k) => retryStore.get(k),
+    set: (k, v) => {
+      retryStore.set(k, v);
+      if (retryStore.size > 2000) retryStore.delete(retryStore.keys().next().value);
+    },
+    del: (k) => retryStore.delete(k),
+    flushAll: () => retryStore.clear(),
+  };
 
   function clearPairingTimer() {
     if (pairingTimer) {
@@ -270,7 +307,6 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
 
   try {
     sock = makeWASocket({
-      // Sin "version": usa la que trae el fork
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -285,6 +321,12 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
       keepAliveIntervalMs: 25000,
       retryRequestDelayMs: 3000,
       defaultQueryTimeoutMs: 60000,
+      msgRetryCounterCache,
+      getMessage: async (key) => {
+        const cached = msgStore.get(`${key.remoteJid}:${key.id}`);
+        return cached?.message || undefined;
+      },
+      cachedGroupMetadata: async (jid) => getCachedGroupMeta(jid),
     });
   } catch (e) {
     try { closeDb(); } catch {}
@@ -292,6 +334,13 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
     setTimeout(() => startSubbotConnection(id, sessionDir, phoneNumber, onCode, _attempt + 1), backoffDelay(_attempt));
     return;
   }
+
+  const rawSend = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (...args) => {
+    const sent = await rawSend(...args);
+    if (sent?.message) cacheMessage(sent);
+    return sent;
+  };
 
   sockets.set(id, { sock, closeDb });
   registerGroupCacheEvents(sock);
@@ -322,6 +371,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
     if (connection === "open") {
       connected = true;
+      attempt = 0;
       clearPairingTimer();
 
       const rawJid = sock.user?.id || "";
@@ -340,6 +390,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
       connected = false;
       clearPairingTimer();
       const statusCode = lastDisconnect?.error?.output?.statusCode;
+      log.warn(`[MANAGER] ${id} desconectado → código: ${statusCode} | ${lastDisconnect?.error?.message || "?"}`);
       updateBotStatus(id, { status: "offline", jid: "" });
       try { closeDb(); } catch {}
       sockets.delete(id);
@@ -351,6 +402,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
       }
 
       if (statusCode === DisconnectReason.connectionReplaced) {
+        log.warn(`[MANAGER] Subbot ${id} reemplazado por otra instancia (440) — no se reconecta`);
         return;
       }
 
@@ -361,11 +413,11 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
       }
 
       if (statusCode === DisconnectReason.restartRequired) {
-        startSubbotConnection(id, sessionDir, null, null, 0);
+        scheduleStart(id, sessionDir, 0, 500);
         return;
       }
 
-      setTimeout(() => startSubbotConnection(id, sessionDir, null, null, _attempt + 1), backoffDelay(_attempt));
+      scheduleStart(id, sessionDir, attempt + 1, backoffDelay(attempt));
     }
   });
 
@@ -376,9 +428,10 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
     for (const msg of messages) {
       if (!msg.message) continue;
       if (msg.key?.remoteJid === "status@broadcast") continue;
+      cacheMessage(msg);
       if (!connected) {
         pendingMessages.push(msg);
-        return;
+        continue;
       }
       handleMessage(sock, msg, id.toUpperCase()).catch(() => {});
     }
@@ -386,17 +439,21 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
 }
 
 export function launchSubbot(id) {
-  if (sockets.has(id)) return;
+  if (sockets.has(id) || pendingStarts.has(id)) return;
 
   const sessionDir = path.resolve(`${SUBBOTS_DIR}/${id}`);
   if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
 
   log.info(`[MANAGER] Lanzando subbot: ${id}`);
 
-  startSubbotConnection(id, sessionDir).catch((e) => {
-    log.error(`[MANAGER] Error lanzando ${id}: ${e.message}`);
-    handleSockExit(id);
-  });
+  pendingStarts.add(id);
+  startSubbotConnection(id, sessionDir)
+    .then(() => pendingStarts.delete(id))
+    .catch((e) => {
+      pendingStarts.delete(id);
+      log.error(`[MANAGER] Error lanzando ${id}: ${e.message}`);
+      handleSockExit(id);
+    });
 }
 
 export async function requestSubbotCode(id, phoneNumber, sock, from) {
@@ -457,10 +514,12 @@ export function launchAllSubbots() {
   if (dirs.length === 0) return;
 
   log.info(`[MANAGER] Relanzando ${dirs.length} subbot(s)...`);
+  let delay = 0;
   for (const id of dirs) {
     const sessionDir = path.resolve(`${SUBBOTS_DIR}/${id}`);
     if (isSessionRegistered(sessionDir)) {
-      launchSubbot(id);
+      setTimeout(() => launchSubbot(id), delay);
+      delay += 2500 + Math.random() * 1500;
     } else {
       log.warn(`[MANAGER] ${id} nunca completó vinculación — eliminando sesión huérfana`);
       fs.rmSync(sessionDir, { recursive: true, force: true });
@@ -468,11 +527,6 @@ export function launchAllSubbots() {
   }
 }
 
-// ─────────────────────────────────────────────
-// Reacción masiva a mensajes de canal
-// Todos los bots (principal + subbots) reaccionan
-// repartidos al azar dentro de `ventanaMs` (5 s por defecto).
-// ─────────────────────────────────────────────
 export async function broadcastReaccionCanal({ canalJid, serverId, emoji, ventanaMs = 5000 }) {
   const bots = getAllSockets().filter((s) => s && s.user);
 
