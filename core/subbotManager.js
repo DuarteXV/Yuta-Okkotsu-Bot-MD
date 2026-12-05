@@ -13,6 +13,7 @@ import { mkdir } from "fs/promises";
 import { log } from "./logger.js";
 import { db } from "../database/db.js";
 import { handleMessage, registerGroupCacheEvents, getCachedGroupMeta } from "./messageHandler.js";
+import { trackSocket } from "./diagLog.js";
 
 const SUBBOTS_DIR = "./sessions/subbots";
 if (!fs.existsSync(SUBBOTS_DIR)) fs.mkdirSync(SUBBOTS_DIR, { recursive: true });
@@ -344,6 +345,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
 
   sockets.set(id, { sock, closeDb });
   registerGroupCacheEvents(sock);
+  trackSocket(sock, id.toUpperCase());
 
   if (useCode) {
     await new Promise((r) => setTimeout(r, 3000));
