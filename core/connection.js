@@ -16,6 +16,7 @@ import { log } from "./logger.js";
 import config from "../config.js";
 import { handleMessage, registerGroupCacheEvents, getCachedGroupMeta } from "./messageHandler.js";
 import { registerMainBot } from "./subbotManager.js";
+import { trackSocket } from "./diagLog.js";
 
 function question(prompt) {
   const rl = readline.createInterface({
@@ -220,6 +221,7 @@ export async function createConnection({
   }
 
   sock.sessionDir = sessionDir;
+  trackSocket(sock, botLabel);
 
   if (useCode && !state.creds.registered) {
     await new Promise((r) => setTimeout(r, 3000));
