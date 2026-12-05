@@ -28,7 +28,8 @@ export default {
     out += "\n\n🔐 *Chats sin descifrar*\n";
     if (!map.size) out += "ninguno desde el último reinicio";
     for (const [k, v] of [...map.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 10)) {
-      out += `\n• ${k.replace("|", " → ")} | fallos: ${v.n}`;
+      const [bot, jid] = k.split("|");
+      out += `\n• ${bot} → ${v.name || jid} | fallos: ${v.n}`;
     }
 
     await reply(out);
