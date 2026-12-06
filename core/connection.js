@@ -1,9 +1,6 @@
 import makeWASocket, {
   DisconnectReason,
   makeCacheableSignalKeyStore,
-  initAuthCreds,
-  BufferJSON,
-  proto,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { mkdir } from "fs/promises";
@@ -17,6 +14,30 @@ import config from "../config.js";
 import { handleMessage, registerGroupCacheEvents, getCachedGroupMeta } from "./messageHandler.js";
 import { registerMainBot } from "./subbotManager.js";
 import { trackSocket } from "./diagLog.js";
+import { useSQLiteAuthState, createRetryCache, createMessageStore } from "./authState.js";
+
+export { useSQLiteAuthState };
+
+const retryCaches = new Map();
+const messageStores = new Map();
+
+function getRetryCache(sessionKey) {
+  let cache = retryCaches.get(sessionKey);
+  if (!cache) {
+    cache = createRetryCache(2000);
+    retryCaches.set(sessionKey, cache);
+  }
+  return cache;
+}
+
+function getMessageStore(sessionKey) {
+  let store = messageStores.get(sessionKey);
+  if (!store) {
+    store = createMessageStore(500);
+    messageStores.set(sessionKey, store);
+  }
+  return store;
+}
 
 function question(prompt) {
   const rl = readline.createInterface({
@@ -29,64 +50,6 @@ function question(prompt) {
       resolve(ans.trim());
     });
   });
-}
-
-export async function useSQLiteAuthState(sessionDir) {
-  if (!fs.existsSync(sessionDir)) {
-    fs.mkdirSync(sessionDir, { recursive: true });
-  }
-
-  const authDb = new Database(path.join(sessionDir, "auth.db"));
-  authDb.pragma("journal_mode = WAL");
-  authDb.exec(`CREATE TABLE IF NOT EXISTS auth (id TEXT PRIMARY KEY, data TEXT)`);
-
-  const readData = (id) => {
-    const row = authDb.prepare("SELECT data FROM auth WHERE id = ?").get(id);
-    return row ? JSON.parse(row.data, BufferJSON.reviver) : null;
-  };
-
-  const writeData = (data, id) => {
-    authDb
-      .prepare("INSERT OR REPLACE INTO auth (id, data) VALUES (?, ?)")
-      .run(id, JSON.stringify(data, BufferJSON.replacer));
-  };
-
-  const removeData = (id) => authDb.prepare("DELETE FROM auth WHERE id = ?").run(id);
-
-  let creds = readData("creds") || initAuthCreds();
-
-  return {
-    state: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const data = {};
-          ids.forEach((id) => {
-            let value = readData(`${type}-${id}`);
-            if (type === "app-state-sync-key" && value) {
-              value = proto.Message.AppStateSyncKeyData.fromObject(value);
-            }
-            data[id] = value;
-          });
-          return data;
-        },
-        set: async (data) => {
-          for (const cat in data) {
-            for (const id in data[cat]) {
-              const val = data[cat][id];
-              if (val) {
-                writeData(val, `${cat}-${id}`);
-              } else {
-                removeData(`${cat}-${id}`);
-              }
-            }
-          }
-        },
-      },
-    },
-    saveCreds: () => writeData(creds, "creds"),
-    closeDb: () => { try { authDb.close(); } catch {} },
-  };
 }
 
 export async function clearSocketFiles(sessionDir) {
@@ -116,7 +79,6 @@ export async function createConnection({
   await mkdir(sessionDir, { recursive: true });
 
   if (_attempt > 0) {
-    // Solo limpiamos sesiones cuando la sesión está corrupta (badSession)
     if (_clean) {
       log.warn(`[${botLabel}] Limpiando base de datos de sockets antes de reconectar...`);
       await clearSocketFiles(sessionDir);
@@ -126,7 +88,10 @@ export async function createConnection({
     await new Promise((r) => setTimeout(r, delay));
   }
 
-  const { state, saveCreds, closeDb } = await useSQLiteAuthState(sessionDir);
+  const sessionKey = path.resolve(sessionDir);
+  const { state, saveCreds, closeDb, scheduleCloseDb } = await useSQLiteAuthState(sessionDir);
+  const msgRetryCounterCache = getRetryCache(sessionKey);
+  const msgStore = getMessageStore(sessionKey);
 
   let useCode = false;
   let phone = phoneNumber;
@@ -159,19 +124,11 @@ export async function createConnection({
   let sock;
   let connectionTimeout;
   let connected = false;
+  let closed = false;
   let pendingMessages = [];
 
-  const msgStore = new Map();
-  const MAX_STORE_SIZE = 500;
-
   function cacheMessage(msg) {
-    if (!msg?.key?.id) return;
-    const cacheKey = `${msg.key.remoteJid}:${msg.key.id}`;
-    msgStore.set(cacheKey, msg);
-    if (msgStore.size > MAX_STORE_SIZE) {
-      const oldestKey = msgStore.keys().next().value;
-      msgStore.delete(oldestKey);
-    }
+    msgStore.cacheMessage(msg);
   }
 
   function clearConnTimeout() {
@@ -199,7 +156,7 @@ export async function createConnection({
       },
       printQRInTerminal: !useCode,
       logger: pino({ level: "silent" }),
-      browser: useCode ? ["Ubuntu", "Chrome", "20.0.04"] : ["YutaBot", "Chrome", "1.0.0"],
+      browser: ["Ubuntu", "Chrome", "20.0.04"],
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: true,
@@ -207,11 +164,8 @@ export async function createConnection({
       keepAliveIntervalMs: 25000,
       retryRequestDelayMs: 3000,
       defaultQueryTimeoutMs: 60000,
-      getMessage: async (key) => {
-        const cacheKey = `${key.remoteJid}:${key.id}`;
-        const cached = msgStore.get(cacheKey);
-        return cached?.message || undefined;
-      },
+      msgRetryCounterCache,
+      getMessage: async (key) => msgStore.getMessage(key),
       cachedGroupMetadata: async (jid) => getCachedGroupMeta(jid),
     });
   } catch (e) {
@@ -219,6 +173,13 @@ export async function createConnection({
     log.error(`[${botLabel}] Error al crear socket: ${e.message}`);
     return createConnection({ sessionDir, botLabel, isSubbot, phoneNumber, _attempt: _attempt + 1 });
   }
+
+  const rawSend = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (...args) => {
+    const sent = await rawSend(...args);
+    if (sent?.message) cacheMessage(sent);
+    return sent;
+  };
 
   sock.sessionDir = sessionDir;
   trackSocket(sock, botLabel);
@@ -273,6 +234,8 @@ export async function createConnection({
     }
 
     if (connection === "close") {
+      if (closed) return;
+      closed = true;
       clearConnTimeout();
       connected = false;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
@@ -280,21 +243,37 @@ export async function createConnection({
 
       log.warn(`[${botLabel}] ❌ Conexión cerrada → código: ${statusCode} | ${errorMsg}`);
 
-      try { closeDb(); } catch {}
-
       if (statusCode === DisconnectReason.loggedOut) {
+        try { closeDb(); } catch {}
         log.error(`[${botLabel}] Sesión cerrada (loggedOut). Elimina el archivo "auth.db" dentro de la carpeta "${path.basename(sessionDir)}" y reinicia.`);
         return;
       }
 
       if (statusCode === DisconnectReason.connectionReplaced) {
+        try { closeDb(); } catch {}
         log.error(`[${botLabel}] Sesión reemplazada por otra instancia. Cerrando.`);
         return;
       }
 
-      const needsClean = statusCode === DisconnectReason.badSession;
-      if (needsClean) {
-        log.error(`[${botLabel}] Sesión corrupta. Se limpiará al reconectar...`);
+      scheduleCloseDb(1500);
+
+      if (statusCode === DisconnectReason.restartRequired) {
+        log.info(`[${botLabel}] Reinicio requerido (515), reconectando rápidamente...`);
+        setTimeout(() => {
+          createConnection({
+            sessionDir,
+            botLabel,
+            isSubbot,
+            phoneNumber,
+            _attempt: 0,
+            _clean: false,
+          });
+        }, 500);
+        return;
+      }
+
+      if (statusCode === DisconnectReason.badSession) {
+        log.warn(`[${botLabel}] Error 500 (badSession), reconectando sin borrar claves Signal...`);
       }
 
       log.info(`[${botLabel}] Reconectando (intento ${_attempt + 1})...`);
@@ -304,7 +283,7 @@ export async function createConnection({
         isSubbot,
         phoneNumber,
         _attempt: _attempt + 1,
-        _clean: needsClean,
+        _clean: false,
       });
     }
   });

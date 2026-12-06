@@ -8,15 +8,6 @@ export default {
     await react("🔄");
     await reply({ text: `🔄 Recargando sesión de *${botLabel}*, vuelvo en un momento...` });
 
-    try {
-      const { clearSocketFiles } = await import("../../core/connection.js");
-      if (sock.sessionDir) {
-        await clearSocketFiles(sock.sessionDir);
-      }
-    } catch (e) {
-      console.error("[reload] Error limpiando sesión:", e.message);
-    }
-
     setTimeout(() => {
       try {
         sock.end(new Error("Reload manual solicitado"));

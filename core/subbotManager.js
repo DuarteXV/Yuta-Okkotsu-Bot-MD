@@ -4,9 +4,6 @@ import Database from "better-sqlite3";
 import makeWASocket, {
   DisconnectReason,
   makeCacheableSignalKeyStore,
-  initAuthCreds,
-  BufferJSON,
-  proto,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { mkdir } from "fs/promises";
@@ -14,6 +11,7 @@ import { log } from "./logger.js";
 import { db } from "../database/db.js";
 import { handleMessage, registerGroupCacheEvents, getCachedGroupMeta } from "./messageHandler.js";
 import { trackSocket } from "./diagLog.js";
+import { useSQLiteAuthState, createRetryCache, createMessageStore } from "./authState.js";
 
 const SUBBOTS_DIR = "./sessions/subbots";
 if (!fs.existsSync(SUBBOTS_DIR)) fs.mkdirSync(SUBBOTS_DIR, { recursive: true });
@@ -21,7 +19,28 @@ if (!fs.existsSync(SUBBOTS_DIR)) fs.mkdirSync(SUBBOTS_DIR, { recursive: true });
 export const activeBots = new Map();
 const sockets = new Map();
 const pendingStarts = new Set();
+const retryCaches = new Map();
+const messageStores = new Map();
+const badSessionCounts = new Map();
 let mainSock = null;
+
+function getRetryCache(id) {
+  let cache = retryCaches.get(id);
+  if (!cache) {
+    cache = createRetryCache(2000);
+    retryCaches.set(id, cache);
+  }
+  return cache;
+}
+
+function getMessageStore(id) {
+  let store = messageStores.get(id);
+  if (!store) {
+    store = createMessageStore(500);
+    messageStores.set(id, store);
+  }
+  return store;
+}
 
 const logger = pino({ level: "silent" });
 const PAIRING_TIMEOUT_MS = 60_000;
@@ -46,6 +65,7 @@ function isSessionRegistered(sessionDir) {
   if (!fs.existsSync(dbPath)) return false;
   try {
     const authDb = new Database(dbPath, { readonly: true, fileMustExist: true });
+    authDb.pragma("busy_timeout = 3000");
     const row = authDb.prepare("SELECT data FROM auth WHERE id = ?").get("creds");
     authDb.close();
     if (!row) return false;
@@ -58,64 +78,6 @@ function isSessionRegistered(sessionDir) {
 
 function esLabelGenerico(label) {
   return !label || label === "Subbot" || label === "MAIN" || label.startsWith("SUB_");
-}
-
-async function useSQLiteAuthState(sessionDir) {
-  if (!fs.existsSync(sessionDir)) {
-    fs.mkdirSync(sessionDir, { recursive: true });
-  }
-
-  const authDb = new Database(path.join(sessionDir, "auth.db"));
-  authDb.pragma("journal_mode = WAL");
-  authDb.exec(`CREATE TABLE IF NOT EXISTS auth (id TEXT PRIMARY KEY, data TEXT)`);
-
-  const readData = (id) => {
-    const row = authDb.prepare("SELECT data FROM auth WHERE id = ?").get(id);
-    return row ? JSON.parse(row.data, BufferJSON.reviver) : null;
-  };
-
-  const writeData = (data, id) => {
-    authDb
-      .prepare("INSERT OR REPLACE INTO auth (id, data) VALUES (?, ?)")
-      .run(id, JSON.stringify(data, BufferJSON.replacer));
-  };
-
-  const removeData = (id) => authDb.prepare("DELETE FROM auth WHERE id = ?").run(id);
-
-  let creds = readData("creds") || initAuthCreds();
-
-  return {
-    state: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const data = {};
-          ids.forEach((id) => {
-            let value = readData(`${type}-${id}`);
-            if (type === "app-state-sync-key" && value) {
-              value = proto.Message.AppStateSyncKeyData.fromObject(value);
-            }
-            data[id] = value;
-          });
-          return data;
-        },
-        set: async (data) => {
-          for (const cat in data) {
-            for (const id in data[cat]) {
-              const val = data[cat][id];
-              if (val) {
-                writeData(val, `${cat}-${id}`);
-              } else {
-                removeData(`${cat}-${id}`);
-              }
-            }
-          }
-        },
-      },
-    },
-    saveCreds: () => writeData(creds, "creds"),
-    closeDb: () => { try { authDb.close(); } catch {} },
-  };
 }
 
 export function registerMainBot(sock, label = "MAIN") {
@@ -203,6 +165,9 @@ export function updateBotStatus(id, data) {
 
 export function removeSubbot(id) {
   pendingStarts.delete(id);
+  retryCaches.delete(id);
+  messageStores.delete(id);
+  badSessionCounts.delete(id);
   const entry = sockets.get(id);
   if (entry) {
     try { entry.closeDb?.(); } catch {}
@@ -261,36 +226,22 @@ function scheduleStart(id, sessionDir, attempt, delay) {
 async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode = null, _attempt = 0) {
   await mkdir(sessionDir, { recursive: true });
 
-  const { state, saveCreds, closeDb } = await useSQLiteAuthState(sessionDir);
+  const { state, saveCreds, closeDb, scheduleCloseDb } = await useSQLiteAuthState(sessionDir);
   const useCode = !!phoneNumber && !state.creds.registered;
 
   let attempt = _attempt;
   let sock;
   let connected = false;
+  let closed = false;
   let pendingMessages = [];
   let pairingTimer = null;
 
-  const msgStore = new Map();
-  const MAX_STORE_SIZE = 500;
+  const msgStore = getMessageStore(id);
+  const msgRetryCounterCache = getRetryCache(id);
 
   function cacheMessage(m) {
-    if (!m?.key?.id) return;
-    msgStore.set(`${m.key.remoteJid}:${m.key.id}`, m);
-    if (msgStore.size > MAX_STORE_SIZE) {
-      msgStore.delete(msgStore.keys().next().value);
-    }
+    msgStore.cacheMessage(m);
   }
-
-  const retryStore = new Map();
-  const msgRetryCounterCache = {
-    get: (k) => retryStore.get(k),
-    set: (k, v) => {
-      retryStore.set(k, v);
-      if (retryStore.size > 2000) retryStore.delete(retryStore.keys().next().value);
-    },
-    del: (k) => retryStore.delete(k),
-    flushAll: () => retryStore.clear(),
-  };
 
   function clearPairingTimer() {
     if (pairingTimer) {
@@ -323,10 +274,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
       retryRequestDelayMs: 3000,
       defaultQueryTimeoutMs: 60000,
       msgRetryCounterCache,
-      getMessage: async (key) => {
-        const cached = msgStore.get(`${key.remoteJid}:${key.id}`);
-        return cached?.message || undefined;
-      },
+      getMessage: async (key) => msgStore.getMessage(key),
       cachedGroupMetadata: async (jid) => getCachedGroupMeta(jid),
     });
   } catch (e) {
@@ -374,6 +322,7 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
     if (connection === "open") {
       connected = true;
       attempt = 0;
+      badSessionCounts.delete(id);
       clearPairingTimer();
 
       const rawJid = sock.user?.id || "";
@@ -389,30 +338,41 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
     }
 
     if (connection === "close") {
+      if (closed) return;
+      closed = true;
       connected = false;
       clearPairingTimer();
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       log.warn(`[MANAGER] ${id} desconectado → código: ${statusCode} | ${lastDisconnect?.error?.message || "?"}`);
-      updateBotStatus(id, { status: "offline", jid: "" });
-      try { closeDb(); } catch {}
+      updateBotStatus(id, { status: "offline" });
       sockets.delete(id);
 
-      if (statusCode === DisconnectReason.loggedOut) {
-        log.warn(`[MANAGER] Subbot ${id} cerró sesión — eliminando...`);
+      if (statusCode === DisconnectReason.loggedOut || statusCode === 403) {
+        try { closeDb(); } catch {}
+        log.warn(`[MANAGER] Subbot ${id} cerró sesión o fue bloqueado (${statusCode}) — eliminando...`);
         removeSubbot(id);
         return;
       }
 
       if (statusCode === DisconnectReason.connectionReplaced) {
+        try { closeDb(); } catch {}
         log.warn(`[MANAGER] Subbot ${id} reemplazado por otra instancia (440) — no se reconecta`);
         return;
       }
 
-      if (statusCode === DisconnectReason.badSession || statusCode === 403) {
-        log.warn(`[MANAGER] Subbot ${id} sesión inválida o bloqueada — eliminando...`);
-        removeSubbot(id);
-        return;
+      if (statusCode === DisconnectReason.badSession) {
+        const count = (badSessionCounts.get(id) || 0) + 1;
+        badSessionCounts.set(id, count);
+        if (count >= 5) {
+          try { closeDb(); } catch {}
+          log.warn(`[MANAGER] Subbot ${id} falló ${count} veces seguidas con 500 (badSession) — eliminando...`);
+          removeSubbot(id);
+          return;
+        }
+        log.warn(`[MANAGER] Subbot ${id} error 500 (${count}/5), reconectando sin borrar sesión...`);
       }
+
+      scheduleCloseDb(1500);
 
       if (statusCode === DisconnectReason.restartRequired) {
         scheduleStart(id, sessionDir, 0, 500);
