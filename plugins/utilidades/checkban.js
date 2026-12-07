@@ -1,5 +1,8 @@
-
 import axios from 'axios';
+import crypto from 'crypto';
+
+const b = (n) => crypto.randomBytes(n).toString('base64url');
+const h = (n) => crypto.randomBytes(n).toString('hex').toUpperCase();
 
 export default {
   name: 'checkban',
@@ -20,14 +23,38 @@ export default {
 
       await react?.('🔎');
 
+      // Separación simple: código de país + número nacional (últimos 10 dígitos)
+      const cc = number.slice(0, Math.max(1, number.length - 10));
+      const inNumber = number.slice(-10);
+
+      const params = new URLSearchParams({
+        cc,
+        in: inNumber,
+        id: h(8),
+        fdid: crypto.randomUUID(),
+        expid: b(16),
+        authkey: b(32),
+        e_keytype: 'BQ',
+        e_ident: b(32),
+        e_regid: b(4),
+        e_skey_id: b(3),
+        e_skey_val: b(32),
+        e_skey_sig: b(64),
+        lg: 'en',
+        lc: 'US',
+        rc: '1',
+        fd: 'false',
+        hasav: '1',
+        tos_version: '5',
+        device_ram: '4,00'
+      });
+
       const response = await axios.post(
         'https://v.whatsapp.net/v2/exist',
-        new URLSearchParams({
-          cc: number.slice(0, number.length - 10),
-          in: number.slice(-10)
-        }).toString(),
+        params.toString(),
         {
           headers: {
+            'User-Agent': 'WhatsApp/2.26.35.75 Android/13 Device/samsung-SM-A325F',
             'Content-Type': 'application/x-www-form-urlencoded'
           },
           timeout: 15000,
