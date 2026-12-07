@@ -4,7 +4,7 @@ import axios from 'axios';
 export default {
   name: 'checkban',
   command: ['checkban'],
-  category: 'tools',
+  category: 'utils',
   description: 'Consulta el estado de registro de un número de WhatsApp',
 
   async run({ sock, from, msg, text, reply, react }) {
