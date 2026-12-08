@@ -97,7 +97,7 @@ async function capturar(url, { width = 1200, height = 900, fullPage = false, rei
 export default {
   name: ['ss', 'screenshot', 'captura'],
   description: 'Captura de pantalla de una web (gratis, sin API key)',
-  category: 'tools',
+  category: 'utils',
 
   async run(ctx) {
     const { reply, text, sock, from, msg } = ctx;
