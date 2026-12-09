@@ -1,4 +1,3 @@
-
 const SEAL_SECRET = "xK9#mQ2$vL7@nR4&jW8*pT6!cF3";
 const BASE = "https://dev.omar-thing.site";
 const WORKER = "https://worker.omar-thing.site/";
