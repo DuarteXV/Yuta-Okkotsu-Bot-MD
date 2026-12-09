@@ -1,13 +1,12 @@
+
 const SEAL_SECRET = "xK9#mQ2$vL7@nR4&jW8*pT6!cF3";
 const BASE = "https://dev.omar-thing.site";
 const WORKER = "https://worker.omar-thing.site/";
 
-const UA = "Mozilla/5.0 (Linux; Android 11; moto g(9) play) AppleWebKit/537.36 Chrome/158.0.8127.92 Mobile Safari/537.36";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const TIMEOUT_MS = 20000;
 const COOLDOWN_MS = 10000;
-
-/* ───────── CIFRADO ───────── */
 
 function morphByte(b, i, seed) {
   b ^= (i * 37 + 13) & 0xff;
@@ -59,11 +58,6 @@ function unseal(value, sealId) {
   return raw.toString("utf8");
 }
 
-const randSealId = () =>
-  Math.floor(Math.random() * 900000) + 100000;
-
-/* ───────── DESCIFRADO WORKER ───────── */
-
 function decryptResponse(hexPayload, hint) {
   if (
     typeof hexPayload !== "string" ||
@@ -100,9 +94,11 @@ function decryptResponse(hexPayload, hint) {
   return JSON.parse(text.slice(idx + MAGIC.length));
 }
 
-/* ───────── HTTP ───────── */
+const randSealId = () =>
+  Math.floor(Math.random() * 900000) + 100000;
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = ms =>
+  new Promise(resolve => setTimeout(resolve, ms));
 
 async function postJSON(url, body, retries = 2) {
   let lastError;
@@ -132,8 +128,10 @@ async function postJSON(url, body, retries = 2) {
 
       if (res.status === 429 || res.status >= 500) {
         lastError = new Error(`HTTP ${res.status}`);
+
         if (attempt < retries)
           await sleep(1500 * (attempt + 1));
+
         continue;
       }
 
@@ -151,6 +149,7 @@ async function postJSON(url, body, retries = 2) {
       ) {
         if (attempt < retries)
           await sleep(1200 * (attempt + 1));
+
         continue;
       }
 
@@ -163,8 +162,6 @@ async function postJSON(url, body, retries = 2) {
 
   throw lastError || new Error("Error HTTP");
 }
-
-/* ───────── PERFIL ───────── */
 
 async function getProfile(username) {
   const sealRes = await postJSON(
@@ -185,11 +182,6 @@ async function getProfile(username) {
 
   return decryptResponse(workerRes.p, workerRes.h);
 }
-
-/* ───────── PAÍS DE CREACIÓN ───────── */
-
-// IMPORTANTE: userId SIN @
-// Mismo procedimiento del scraper original.
 
 async function getRegion(userId, rt) {
   const sealId = randSealId();
@@ -218,8 +210,6 @@ async function getRegion(userId, rt) {
 
   return /^[A-Z]{2}$/.test(code) ? code : null;
 }
-
-/* ───────── INFORMACIÓN ADICIONAL ───────── */
 
 async function siteCall(name, payload) {
   const sealId = randSealId();
@@ -258,8 +248,6 @@ const getLastActive = async userId => {
 
   return data.label;
 };
-
-/* ───────── UTILIDADES ───────── */
 
 function parseUsername(input) {
   let s = String(input || "").trim();
@@ -371,8 +359,6 @@ function extractQuery(args, msg) {
   return text;
 }
 
-/* ───────── FORMATO ───────── */
-
 function buildCaption(d, extra) {
   const L = [];
 
@@ -394,32 +380,14 @@ function buildCaption(d, extra) {
   add("Nickname", d.nickname);
   add("Usuario", d.username ? `@${d.username}` : null);
   add("ID", d.userId);
-
-  add(
-    "Idioma",
-    langLabel(d.language)
-  );
-
-  add(
-    "Nivel",
-    extra.level ? `Lv.${extra.level}` : null
-  );
-
+  add("Idioma", langLabel(d.language));
+  add("Nivel", extra.level ? `Lv.${extra.level}` : null);
   add("Creado", d.accountCreated);
-
   add("Verificado", yesNo(d.isVerified));
-
-  add(
-    "Privada",
-    yesNo(d.privateAccount ?? d.isPrivate)
-  );
-
+  add("Privada", yesNo(d.privateAccount ?? d.isPrivate));
   add("Comercio", yesNo(d.isSeller));
   add("En vivo", yesNo(d.isLive));
-
   add("Últ. actividad", extra.lastActive);
-
-  L.push("", "📊 *Estadísticas*");
 
   const stats = d.stats || {};
 
@@ -431,30 +399,27 @@ function buildCaption(d, extra) {
     ["Amigos", fmtNum(stats.friends)]
   ].filter(([, value]) => value != null);
 
-  values.forEach(([label, value], i) => {
-    L.push(
-      `${i === values.length - 1 ? "└" : "├"} ${label}: ${value}`
-    );
-  });
+  if (values.length) {
+    L.push("", "📊 *Estadísticas*");
 
-  if (d.about && d.about !== "N/A") {
+    values.forEach(([label, value], i) => {
+      L.push(
+        `${i === values.length - 1 ? "└" : "├"} ${label}: ${value}`
+      );
+    });
+  }
+
+  if (d.about && d.about !== "N/A")
     L.push("", `📝 *Bio:* ${d.about}`);
-  }
 
-  if (d.bioLink && d.bioLink !== "N/A") {
+  if (d.bioLink && d.bioLink !== "N/A")
     L.push(`🔗 *Enlace:* ${d.bioLink}`);
-  }
 
-  if (d.username) {
+  if (d.username)
     L.push(`🌐 https://www.tiktok.com/@${d.username}`);
-  }
 
-  if (d.avatar && d.avatar !== "N/A") {
+  if (d.avatar && d.avatar !== "N/A")
     L.push(`🖼️ *Avatar:* ${d.avatar}`);
-  }
-
-  // País de creación: primero consulta /api/v1/reg.
-  // Si no está disponible, utiliza userRegionCode.
 
   const countryCode =
     extra.regionCode ||
@@ -475,8 +440,6 @@ function buildCaption(d, extra) {
   return L.join("\n");
 }
 
-/* ───────── ESTADO ───────── */
-
 const cooldowns = new Map();
 const running = new Set();
 
@@ -493,15 +456,10 @@ async function editOrSend(sock, from, sent, text) {
   return sock.sendMessage(from, { text });
 }
 
-/* ───────── PLUGIN ───────── */
-
 export default {
   name: ["ttstalk", "tt"],
-
   description: "Consulta perfiles públicos de TikTok y país de creación",
-
   category: "utils",
-
   ownerOnly: false,
 
   async run({ sock, from, msg, reply, args }) {
@@ -555,19 +513,11 @@ export default {
         return;
       }
 
-      // Consultas adicionales en paralelo,
-      // igual que en el scraper original.
-
       const [region, level, lastActive] =
         await Promise.all([
-          getRegion(data.userId, data.rt)
-            .catch(() => null),
-
-          getLevel(data.userId)
-            .catch(() => null),
-
-          getLastActive(data.userId)
-            .catch(() => null)
+          getRegion(data.userId, data.rt).catch(() => null),
+          getLevel(data.userId).catch(() => null),
+          getLastActive(data.userId).catch(() => null)
         ]);
 
       const extra = {
@@ -578,24 +528,48 @@ export default {
               ? data.userRegionCode
               : null
           ),
-
         level:
           level && level !== "unknown"
             ? level
             : null,
-
-        lastActive:
-          lastActive || null
+        lastActive: lastActive || null
       };
 
       const caption = buildCaption(data, extra);
+      const avatar = data.avatar;
 
-      await editOrSend(
-        sock,
-        from,
-        sent,
-        caption
-      );
+      if (avatar && /^https?:\/\//i.test(avatar)) {
+        try {
+          const sentImage = await sock.sendMessage(from, {
+            image: { url: avatar },
+            caption
+          });
+
+          if (sent?.key) {
+            await sock.sendMessage(from, {
+              delete: sent.key
+            }).catch(() => {});
+          }
+
+          return sentImage;
+
+        } catch (imageError) {
+          await editOrSend(
+            sock,
+            from,
+            sent,
+            caption
+          );
+        }
+
+      } else {
+        await editOrSend(
+          sock,
+          from,
+          sent,
+          caption
+        );
+      }
 
     } catch (error) {
       const msgErr = /429/.test(error.message)
