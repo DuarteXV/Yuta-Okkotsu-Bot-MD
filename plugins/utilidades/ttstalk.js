@@ -456,7 +456,7 @@ async function editOrSend(sock, from, sent, text) {
 }
 
 export default {
-  name: ["ttstalk", "tt"],
+  name: ["ttstalk"],
   description: "Consulta perfiles públicos de TikTok y país de creación",
   category: "utils",
   ownerOnly: false,
