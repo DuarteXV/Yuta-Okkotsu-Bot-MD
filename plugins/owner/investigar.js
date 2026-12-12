@@ -8,14 +8,16 @@ import chromium from '@sparticuz/chromium';
 const require_ = createRequire(import.meta.url);
 
 /* ---------- entorno Chromium: sin root, sin libs del sistema ---------- */
+// Usamos siempre os.tmpdir() (/tmp en Linux) porque es el único directorio
+// que en contenedores garantiza W_OK + X_OK y permite chmod sobre los .so
+// que extrae @sparticuz/chromium (libEGL.so, libGLESv2.so, etc.).
 let TMP;
 try {
-  TMP = path.join(process.cwd(), '.chromium-tmp');
-  fs.mkdirSync(TMP, { recursive: true });
-  fs.accessSync(TMP, fs.constants.W_OK);
-} catch {
   TMP = path.join(os.tmpdir(), 'chromium-fp');
-  try { fs.mkdirSync(TMP, { recursive: true }); } catch {}
+  fs.mkdirSync(TMP, { recursive: true });
+  fs.accessSync(TMP, fs.constants.W_OK | fs.constants.X_OK);
+} catch {
+  TMP = os.tmpdir();
 }
 process.env.TMPDIR = TMP;
 process.env.TMP = TMP;
@@ -105,7 +107,7 @@ async function getPage() {
         '--disable-software-rasterizer',
       ],
       defaultViewport: { width: 412, height: 915 },
-      // ✅ Sin argumento: usa el bin/ del paquete (chromium.br + fonts.tar.br)
+      // Sin argumento: usa el bin/ del paquete (chromium.br + fonts.tar.br)
       // y extrae el binario al TMPDIR que definimos arriba.
       executablePath: await chromium.executablePath(),
       headless: chromium.headless,
