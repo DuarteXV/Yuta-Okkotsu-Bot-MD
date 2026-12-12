@@ -1,5 +1,26 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import puppeteer from 'puppeteer-core';
 import chromium from '@sparticuz/chromium';
+
+// TMP propio (evita el EPERM de chmod en /tmp) y sin WebGL (no extrae libEGL.so).
+// Si cwd no es escribible, cae a os.tmpdir() en vez de romper el import.
+let TMP;
+try {
+  TMP = path.join(process.cwd(), '.chromium-tmp');
+  fs.mkdirSync(TMP, { recursive: true });
+  fs.accessSync(TMP, fs.constants.W_OK);
+} catch {
+  TMP = path.join(os.tmpdir(), 'chromium-fp');
+  try {
+    fs.mkdirSync(TMP, { recursive: true });
+  } catch {}
+}
+process.env.TMPDIR = TMP;
+process.env.TMP = TMP;
+
+chromium.setGraphicsMode = false;
 
 const DEMO = 'https://fingerprint.to/demo';
 const UA =
@@ -11,9 +32,9 @@ const TOKEN_TIMEOUT = 45000;
 const FETCH_TIMEOUT = 90000;
 const IDLE_CLOSE = 5 * 60 * 1000;
 
-// 'phone' está confirmado en la captura (#75/#103: type=phone).
-// 'email' y 'username' son los valores del selector de la propia demo;
-// si el servidor los rechaza, el error se muestra tal cual.
+// 'phone' confirmado en la captura (#79/#108: type=phone).
+// 'email' y 'username' son los valores del selector de la demo
+// (meta.usernamePlatforms / meta.emailPlatforms confirman que existen).
 const TYPES = {
   numero: 'phone',
   'número': 'phone',
@@ -61,10 +82,11 @@ async function getPage() {
         '--no-sandbox',
         '--disable-dev-shm-usage',
         '--disable-gpu',
+        '--disable-software-rasterizer',
       ],
       defaultViewport: { width: 412, height: 915 },
-      executablePath: await chromium.executablePath(),
-      headless: 'shell',
+      executablePath: await chromium.executablePath(TMP),
+      headless: chromium.headless,
     });
     page = await browser.newPage();
     await page.setUserAgent(UA);
@@ -113,6 +135,7 @@ async function getToken(p) {
 
 const META_EVENTS = new Set(['connected', 'start', 'done']);
 const SKIP_EVENTS = new Set(['checked']);
+const META_FIELDS = ['total', 'usernamePlatforms', 'emailPlatforms'];
 
 function parseSSE(body) {
   const events = [];
@@ -153,7 +176,9 @@ function parseSSE(body) {
       typeof data === 'object' &&
       !Array.isArray(data)
     ) {
-      Object.assign(out.meta, data);
+      for (const k of META_FIELDS) {
+        if (data[k] != null) out.meta[k] = data[k];
+      }
     }
   }
   if (!out.results.length) {
@@ -198,7 +223,7 @@ async function search(query, type, allowRetry = true) {
   if (
     allowRetry &&
     out.error &&
-    /verification token/i.test(String(out.error.error || ''))
+    /verification/i.test(String(out.error.error || ''))
   ) {
     return search(query, type, false);
   }
@@ -210,6 +235,14 @@ function fmt(v) {
   if (v && typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }
+
+const HIDDEN = new Set([
+  'duration',
+  'sourceQuery',
+  'platform',
+  'platformUrl',
+  'locked',
+]);
 
 function buildCaption(query, type, out) {
   const L = [];
@@ -231,16 +264,29 @@ function buildCaption(query, type, out) {
   const MAX = 10;
   for (let i = 0; i < Math.min(out.results.length, MAX); i++) {
     const r = out.results[i];
-    L.push(`*${i + 1}.*`);
-    if (r && typeof r === 'object' && !Array.isArray(r)) {
-      for (const [k, v] of Object.entries(r)) {
-        if (v == null || v === '' || (Array.isArray(v) && !v.length)) continue;
-        let s = fmt(v);
-        if (s.length > 200) s = s.slice(0, 200) + '…';
-        L.push(`   ${k}: ${s}`);
+
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      L.push(`*${i + 1}.* ${fmt(r)}`, '');
+      continue;
+    }
+
+    const title = r.platform ? `*${i + 1}. ${r.platform}*` : `*${i + 1}.*`;
+    L.push(r.locked ? `${title} 🔒` : title);
+    if (r.platformUrl) L.push(`   🔗 ${r.platformUrl}`);
+
+    for (const [k, v] of Object.entries(r)) {
+      if (HIDDEN.has(k)) continue;
+      if (v == null || v === '' || (Array.isArray(v) && !v.length)) continue;
+
+      if (k === 'extras' && v && typeof v === 'object') {
+        const n = Object.keys(v).length;
+        if (n) L.push(`   extras: ${n} campo(s) oculto(s)`);
+        continue;
       }
-    } else {
-      L.push(`   ${fmt(r)}`);
+
+      let s = fmt(v);
+      if (s.length > 200) s = s.slice(0, 200) + '…';
+      L.push(`   ${k}: ${s}`);
     }
     L.push('');
   }
