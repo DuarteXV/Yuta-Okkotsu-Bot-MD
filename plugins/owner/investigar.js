@@ -256,8 +256,8 @@ async function editOrSend(sock, from, sent, text) {
 export default {
   name: ['numero', 'número', 'correo', 'fp'],
   description: 'Busca un teléfono o correo en fingerprint.to',
-  category: 'utils',
-  ownerOnly: false,
+  category: 'owner',
+  ownerOnly: true,
 
   async run({ sock, from, msg, reply, args }) {
     const raw = extractQuery(args, msg);
