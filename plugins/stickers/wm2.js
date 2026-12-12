@@ -8,8 +8,8 @@ async function addExif(buffer, author) {
   await img.load(buffer)
 
   const json = {
-    'sticker-pack-id': crypto.randomBytes(32).toString('hex'),
-    'sticker-pack-name': '',
+    'sticker-pack-id': crypto.randomUUID(),
+    'sticker-pack-name': '\u200B',
     'sticker-pack-publisher': author,
     emojis: ['⚔️']
   }
@@ -20,7 +20,7 @@ async function addExif(buffer, author) {
     0x49, 0x49, 0x2A, 0x00,
     0x08, 0x00, 0x00, 0x00,
     0x01, 0x00, 0x41, 0x57,
-    0x07, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x01, 0x00,
     0x00, 0x00, 0x16, 0x00,
     0x00, 0x00
   ])
@@ -35,7 +35,7 @@ async function addExif(buffer, author) {
 
 export default {
   name: ['wm2'],
-  description: 'Cambia la metadata del sticker (blanco)',
+  description: 'Modifica metadata del sticker',
   category: 'stickers',
   ownerOnly: false,
 
@@ -47,16 +47,16 @@ export default {
       const quoted = contextInfo?.quotedMessage
 
       if (!quoted?.stickerMessage) {
-        return await reply({
-          text: `❌ Responde a un sticker.\n\n✦ ${usedPrefix}wm2 DuarteXV`
+        return reply({
+          text: `❌ Responde a un sticker.\nEjemplo: ${usedPrefix}wm2 DuarteXV`
         })
       }
 
       const author = args.join(' ').trim()
 
       if (!author) {
-        return await reply({
-          text: `❌ Escribe el nuevo autor.\nEjemplo: ${usedPrefix}wm2 DuarteXV`
+        return reply({
+          text: `❌ Escribe el autor.\nEjemplo: ${usedPrefix}wm2 DuarteXV`
         })
       }
 
@@ -78,31 +78,17 @@ export default {
         { sock }
       )
 
-      if (!buffer?.length) {
-        throw new Error('No se pudo descargar el sticker.')
-      }
+      if (!buffer?.length) throw new Error('No se pudo descargar el sticker.')
 
       const sticker = await addExif(buffer, author)
 
-      if (!sticker?.length) {
-        throw new Error('No se pudo generar el sticker.')
-      }
-
-      await sock.sendMessage(
-        from,
-        { sticker },
-        { quoted: msg }
-      )
+      await sock.sendMessage(from, { sticker }, { quoted: msg })
 
       await react('✅')
-
     } catch (error) {
       console.error('Error en wm2:', error)
-
       await react('❌')
-      await reply({
-        text: `❌ ${error.message}`
-      })
+      await reply({ text: `❌ ${error.message}` })
     }
   }
 }
