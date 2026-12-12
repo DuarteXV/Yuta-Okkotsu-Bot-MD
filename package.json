@@ -22,6 +22,7 @@
     "jimp": "*",
     "node-webpmux": "^3.1.7",
     "pino": "^8.19.0",
+    "playwright": "^1.49.0",
     "qrcode-terminal": "^0.12.0",
     "sharp": "^0.33.5",
     "tough-cookie": "^5.1.2",
