@@ -105,7 +105,9 @@ async function getPage() {
         '--disable-software-rasterizer',
       ],
       defaultViewport: { width: 412, height: 915 },
-      executablePath: await chromium.executablePath(TMP),
+      // ✅ Sin argumento: usa el bin/ del paquete (chromium.br + fonts.tar.br)
+      // y extrae el binario al TMPDIR que definimos arriba.
+      executablePath: await chromium.executablePath(),
       headless: chromium.headless,
     });
     page = await browser.newPage();
