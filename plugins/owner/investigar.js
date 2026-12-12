@@ -189,6 +189,7 @@ function detectType(cmd, q) {
 
 export default {
   name: ['numero', 'número', 'correo', 'usuario', 'fingerprint', 'fp'],
+ description : 'investiga numeros'
   category: 'owner',
 
   execute: async (m, { conn, args, text, usedPrefix, command }) => {
