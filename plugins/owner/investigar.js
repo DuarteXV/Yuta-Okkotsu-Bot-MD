@@ -260,20 +260,20 @@ export default {
   name: ['numero', 'número', 'correo', 'usuario', 'fingerprint', 'fp'],
   description: 'investiga numeros',
   category: 'owner',
+  ownerOnly: true,
 
-  execute: async (m, { conn, args, text, usedPrefix, command }) => {
+  async run(ctx) {
+    const { reply, args, text, usedPrefix = '.', command } = ctx;
     const q = (text || (args || []).join(' ') || '').trim();
 
     if (!q) {
-      return conn.reply(
-        m.chat,
-        `Uso:\n${usedPrefix}número +573135180876\n${usedPrefix}correo duarte.xd@gmail.com\n${usedPrefix}usuario nombre`,
-        m
-      );
+      return reply({
+        text: `Uso:\n${usedPrefix}número +573135180876\n${usedPrefix}correo duarte.xd@gmail.com\n${usedPrefix}usuario nombre`,
+      });
     }
 
-    const type = detectType(command, q);
-    await conn.reply(m.chat, '🔍 Buscando…', m);
+    const type = detectType(command || '', q);
+    await reply({ text: '🔍 Buscando…' });
 
     try {
       const out = await search(q, type);
@@ -283,17 +283,15 @@ export default {
         const extra = out.error.verificationFailed
           ? ' (Turnstile rechazado)'
           : '';
-        return conn.reply(m.chat, `❌ ${msg}${extra}`, m);
+        return reply({ text: `❌ ${msg}${extra}` });
       }
 
-      return conn.reply(m.chat, buildCaption(q, type, out), m);
+      return reply({ text: buildCaption(q, type, out) });
     } catch (e) {
       await closeBrowser();
-      return conn.reply(
-        m.chat,
-        `❌ No se pudo completar la búsqueda.\n> ${e.message}`,
-        m
-      );
+      return reply({
+        text: `❌ No se pudo completar la búsqueda.\n> ${e.message}`,
+      });
     }
   },
 };
