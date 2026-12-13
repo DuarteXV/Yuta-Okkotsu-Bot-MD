@@ -1,7 +1,6 @@
+import puppeteer from 'puppeteer-core';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { chromium as pwChromium } from 'playwright';
 
 const DEMO = 'https://fingerprint.to/demo';
 const UA =
@@ -20,7 +19,6 @@ const TYPES = {
 };
 
 let browser = null;
-let context = null;
 let page = null;
 let booting = null;
 let idleTimer = null;
@@ -37,45 +35,32 @@ function serialize(fn) {
   return run;
 }
 
-/* ---------- localización de Chromium ---------- */
+/* ---------- localización del binario de Chromium ---------- */
 function findChromePath() {
   if (chromePathCache) return chromePathCache;
 
-  const home = process.env.HOME || '/home/container';
-  const candidates = [];
-
-  if (process.env.CHROME_PATH) candidates.push(process.env.CHROME_PATH);
-
-  // 1) Ruta que conoce Playwright
-  try {
-    const p = pwChromium.executablePath();
-    if (p) candidates.push(p);
-  } catch {}
-
-  // 2) Búsqueda manual en ~/.cache/ms-playwright/
-  const cacheDir = path.join(home, '.cache', 'ms-playwright');
-  try {
-    if (fs.existsSync(cacheDir)) {
-      for (const d of fs.readdirSync(cacheDir)) {
-        if (d.startsWith('chromium-')) {
-          candidates.push(path.join(cacheDir, d, 'chrome-linux', 'chrome'));
-        }
-      }
-    }
-  } catch {}
-
-  // 3) Binarios del sistema
-  candidates.push(
+  const cwd = process.cwd();
+  const candidates = [
+    process.env.CHROME_PATH,
+    // 👇 ruta confirmada en tu contenedor
+    '/home/container/chromium-custom',
+    path.join(cwd, 'chromium-custom'),
+    // fallbacks por si mueves el binario
+    path.join(cwd, 'chromium-v131.0.0-pack', 'chromium'),
+    path.join(cwd, 'chromium-v131.0.0-pack', 'chrome'),
+    path.join(cwd, 'chromium-pack', 'chromium'),
+    path.join(cwd, 'chromium', 'chrome'),
+    path.join(cwd, 'chrome-linux', 'chrome'),
+    path.join(cwd, 'chrome-linux64', 'chrome'),
+    '/home/container/chromium-v131.0.0-pack/chromium',
+    '/home/container/chromium/chrome',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    path.join(home, 'chrome-linux', 'chrome'),
-  );
+  ].filter(Boolean);
 
   for (const c of candidates) {
     try {
-      if (!c) continue;
       const st = fs.statSync(c);
       if (!st.isFile()) continue;
       fs.accessSync(c, fs.constants.X_OK);
@@ -83,6 +68,41 @@ function findChromePath() {
       return c;
     } catch {}
   }
+
+  // último recurso: búsqueda recursiva en cwd
+  try {
+    const walk = (dir, depth) => {
+      if (depth < 0) return null;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return null;
+      }
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isFile() && (e.name === 'chromium' || e.name === 'chrome' || e.name === 'chromium-custom')) {
+          try {
+            fs.accessSync(full, fs.constants.X_OK);
+            return full;
+          } catch {}
+        }
+      }
+      for (const e of entries) {
+        if (e.isDirectory() && !e.name.startsWith('.')) {
+          const found = walk(path.join(dir, e.name), depth - 1);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const found = walk(cwd, 3);
+    if (found) {
+      chromePathCache = found;
+      return found;
+    }
+  } catch {}
+
   return null;
 }
 
@@ -90,9 +110,8 @@ function requireChromePath() {
   const p = findChromePath();
   if (!p) {
     throw new Error(
-      'Chromium no encontrado. Ejecuta una vez:\n' +
-      '  npx playwright install chromium\n' +
-      'Si ya lo instalaste, comprueba que ~/.cache/ms-playwright/chromium-*/chrome-linux/chrome exista.'
+      'Chromium estático no encontrado. Asegúrate de tener /home/container/chromium-custom ' +
+      'o define CHROME_PATH en el entorno.'
     );
   }
   return p;
@@ -101,10 +120,8 @@ function requireChromePath() {
 /* ---------- ciclo de vida del navegador ---------- */
 async function closeBrowser() {
   clearTimeout(idleTimer);
-  try { await context?.close(); } catch {}
   try { await browser?.close(); } catch {}
   browser = null;
-  context = null;
   page = null;
   lastToken = null;
 }
@@ -123,31 +140,26 @@ async function getPage() {
     await closeBrowser();
     const executablePath = requireChromePath();
 
-    browser = await pwChromium.launch({
+    browser = await puppeteer.launch({
       executablePath,
       headless: true,
       args: [
         '--no-sandbox',
+        '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
         '--disable-gpu',
         '--disable-software-rasterizer',
-        '--disable-setuid-sandbox',
+        '--single-process',
+        '--no-zygote',
       ],
-    });
-
-    context = await browser.newContext({
+      defaultViewport: { width: 412, height: 915 },
       userAgent: UA,
-      viewport: { width: 412, height: 915 },
-      deviceScaleFactor: 1,
-      isMobile: true,
-      hasTouch: true,
     });
 
-    page = await context.newPage();
-
+    page = await browser.newPage();
     await page.goto(DEMO, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT });
     await page.waitForFunction(
-      () => window.turnstile && typeof window.turnstile.getResponse === 'function',
+      'window.turnstile && typeof window.turnstile.getResponse === "function"',
       { timeout: NAV_TIMEOUT }
     );
 
@@ -158,7 +170,7 @@ async function getPage() {
   try { return await booting; } finally { booting = null; }
 }
 
-/* ---------- turnstile ---------- */
+/* ---------- Turnstile ---------- */
 async function readToken(p) {
   return p.evaluate(() => {
     try { return window.turnstile.getResponse() || null; } catch { return null; }
@@ -289,8 +301,9 @@ function buildCaption(query, type, out) {
   return L.join('\n').trim();
 }
 
-function detectType(cmd, q) {
-  if (TYPES[cmd]) return TYPES[cmd];
+function detectType(q) {
+  const first = q.split(/\s+/)[0]?.toLowerCase();
+  if (TYPES[first]) return TYPES[first];
   if (/^[+\d][\d\s()-]{5,}$/.test(q)) return 'phone';
   if (q.includes('@')) return 'email';
   return 'username';
@@ -303,25 +316,69 @@ export default {
   category: 'owner',
   ownerOnly: true,
 
-  async run(ctx) {
-    const { reply, args, text, usedPrefix = '.', command } = ctx;
-    const q = (text || (args || []).join(' ') || '').trim();
-    if (!q) {
-      return reply({ text: `Uso:\n${usedPrefix}número +573135180876\n${usedPrefix}correo duarte.xd@gmail.com\n${usedPrefix}usuario nombre` });
+  async run({ sock, from, args, react, msg }) {
+    const raw = args.join(' ').trim();
+    if (!raw) {
+      return sock.sendMessage(
+        from,
+        {
+          text:
+            'Uso:\n' +
+            '• .numero +573135180876\n' +
+            '• .correo duarte.xd@gmail.com\n' +
+            '• .usuario nombre\n' +
+            '• .fp <query> (detección automática)',
+        },
+        { quoted: msg }
+      );
     }
-    const type = detectType(command || '', q);
-    await reply({ text: '🔍 Buscando…' });
+
+    const parts = raw.split(/\s+/);
+    let type;
+    let query;
+    if (TYPES[parts[0]?.toLowerCase()]) {
+      type = TYPES[parts[0].toLowerCase()];
+      query = parts.slice(1).join(' ').trim();
+    } else {
+      type = detectType(raw);
+      query = raw;
+    }
+
+    if (!query) {
+      return sock.sendMessage(
+        from,
+        { text: '❌ Falta el valor a buscar después del tipo.' },
+        { quoted: msg }
+      );
+    }
+
+    await react('🔍');
+    await sock.sendMessage(from, { text: '🔍 Buscando…' }, { quoted: msg });
+
     try {
-      const out = await serialize(() => search(q, type));
+      const out = await serialize(() => search(query, type));
+
       if (out.error) {
-        const msg = out.error.error || 'Error desconocido';
+        const m = out.error.error || 'Error desconocido';
         const extra = out.error.verificationFailed ? ' (Turnstile rechazado)' : '';
-        return reply({ text: `❌ ${msg}${extra}` });
+        await react('❌');
+        return sock.sendMessage(from, { text: `❌ ${m}${extra}` }, { quoted: msg });
       }
-      return reply({ text: buildCaption(q, type, out) });
+
+      await react('✅');
+      return sock.sendMessage(
+        from,
+        { text: buildCaption(query, type, out) },
+        { quoted: msg }
+      );
     } catch (e) {
       await closeBrowser();
-      return reply({ text: `❌ No se pudo completar la búsqueda.\n> ${e.message}` });
+      await react('❌');
+      return sock.sendMessage(
+        from,
+        { text: `❌ No se pudo completar la búsqueda.\n> ${e.message}` },
+        { quoted: msg }
+      );
     }
   },
 };
