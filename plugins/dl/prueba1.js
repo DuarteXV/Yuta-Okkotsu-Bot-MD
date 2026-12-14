@@ -38,6 +38,17 @@ function isVideoUrl(url) {
     /\.(?:mp4|m3u8)(?:[?#]|$)/i.test(url)
 }
 
+function isPinterestUrl(value) {
+  try {
+    const url = new URL(value)
+
+    return /(^|\.)pinterest\.[a-z.]+$/i.test(url.hostname) ||
+      /^pin\.it$/i.test(url.hostname)
+  } catch {
+    return false
+  }
+}
+
 function extractVideoUrls(text) {
   const found = new Set()
   const source = cleanText(text)
@@ -55,7 +66,13 @@ function extractVideoUrls(text) {
   return [...found]
 }
 
-function inspectObject(obj, debug = {}, found = new Set(), pathName = '', depth = 0) {
+function inspectObject(
+  obj,
+  debug = {},
+  found = new Set(),
+  pathName = '',
+  depth = 0
+) {
   if (!obj || typeof obj !== 'object' || depth > 12) {
     return { found, debug }
   }
@@ -117,6 +134,7 @@ function parseVideoData(html, pins = []) {
   }
 }
 
+// BÚSQUEDA DE VIDEOS
 async function searchPinterestVideos(query, limit = 5) {
   const sourceUrl =
     `/search/pins/?q=${encodeURIComponent(query)}&rs=typed`
@@ -199,6 +217,38 @@ async function searchPinterestVideos(query, limit = 5) {
   }
 }
 
+// EXTRAER VIDEO DESDE UN ENLACE
+async function resolvePinterestUrl(url) {
+  const page = await fetch(url, {
+    headers: {
+      'User-Agent': UA,
+      'Accept-Language': 'es-419,es;q=0.9'
+    },
+    redirect: 'follow'
+  })
+
+  if (!page.ok) {
+    throw new Error(`Pinterest HTTP ${page.status}`)
+  }
+
+  const finalUrl = page.url
+  const html = await page.text()
+
+  const parsed = parseVideoData(html)
+
+  if (!parsed.videos.length) {
+    throw new Error(
+      'No se encontró el video en el HTML del pin. Pinterest podría requerir otra forma de acceso.'
+    )
+  }
+
+  return {
+    video: parsed.videos[0],
+    pinUrl: finalUrl
+  }
+}
+
+// DESCARGAR VIDEO
 async function downloadVideo(url) {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), 'pinterest-')
@@ -259,13 +309,41 @@ export default {
         '*Uso:*\n' +
         '• .prueba1 kaiser\n' +
         '• .prueba1 kaiser x5\n' +
-        '• .prueba1 kaiser json'
+        '• .prueba1 kaiser json\n' +
+        '• .prueba1 https://pin.it/xxxxx\n' +
+        '• .prueba1 https://www.pinterest.com/pin/xxxxx/'
       )
     }
 
     try {
       await react?.('🔎')
 
+      // MODO ENLACE DIRECTO
+      const urlMatch = raw.match(/https?:\/\/\S+/i)
+
+      if (urlMatch && isPinterestUrl(urlMatch[0])) {
+        await reply('🔍 Obteniendo video del pin...')
+
+        const result = await resolvePinterestUrl(urlMatch[0])
+        const buffer = await downloadVideo(result.video)
+
+        await sock.sendMessage(
+          from,
+          {
+            video: buffer,
+            mimetype: 'video/mp4',
+            caption: '🎥 Pinterest Downloader'
+          },
+          {
+            quoted: msg
+          }
+        )
+
+        await react?.('✅')
+        return
+      }
+
+      // MODO BÚSQUEDA
       const jsonMode = /\bjson\b/i.test(raw)
       const countMatch = raw.match(/\bx(\d{1,2})\b/i)
 
@@ -329,6 +407,7 @@ export default {
         try {
           const buffer = await downloadVideo(url)
           downloaded.push(buffer)
+
         } catch (error) {
           console.error('VIDEO DOWNLOAD:', error.message)
 
