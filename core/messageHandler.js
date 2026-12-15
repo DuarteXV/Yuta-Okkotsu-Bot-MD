@@ -8,7 +8,7 @@ import { claimOnce } from "./subbotManager.js";
 
 const GROUP_TTL = 10 * 60 * 1000;
 const groupCache = new Map();
-const prefixes = Array.isArray(config.prefix) ? config.prefix : [config.prefix];
+const defaultPrefixes = Array.isArray(config.prefix) ? config.prefix : [config.prefix];
 
 const configuredLidCache = new Map();
 
@@ -110,6 +110,11 @@ export async function handleMessage(sock, rawMsg, botLabel = "MAIN", mainBotNum 
     let sender = cleanJid(senderJid);
     const senderLid = cleanJid(senderLidJid);
     const botJid = cleanJid(sock.user?.id || "");
+    const botNum = botJid.split("@")[0];
+
+    // Prefijo propio de este bot (si no tiene, usa el de config.js)
+    const botPrefix = db.getBotPrefix(botNum);
+    const prefixes = botPrefix ? [botPrefix] : defaultPrefixes;
 
     const body =
       msg.message?.conversation ||
@@ -194,7 +199,6 @@ export async function handleMessage(sock, rawMsg, botLabel = "MAIN", mainBotNum 
 
     const senderNum = sender.split("@")[0];
 
-    const botNum = botJid.split("@")[0];
     const botLid = cleanJid(sock.user?.lid || "");
     const permNum = fromMe ? botNum : senderNum;
     const permLid = fromMe ? botLid : rawSenderLid;
@@ -269,7 +273,7 @@ export async function handleMessage(sock, rawMsg, botLabel = "MAIN", mainBotNum 
     if (!plugin) {
       if (!claimOnce(`deny:${msg.key.id}`)) return;
       return await sock.sendMessage(from, {
-        text: `✖️ EƖ ᥴoᴍanძo "*${usedPrefix}${cmdName}*" ɴo ᧉxı𝗌ƚᧉ o ᧉ𝗌ƚ⍺ m⍺Ɩ ᧉsᥴꭇiƚo.\n> usa *.help* para ver la lista de comandos.`
+        text: `✖️ EƖ ᥴoᴍanძo "*${usedPrefix}${cmdName}*" ɴo ᧉxı𝗌ƚᧉ o ᧉ𝗌ƚ⍺ m⍺Ɩ ᧉsᥴꭇiƚo.\n> usa *${usedPrefix}help* para ver la lista de comandos.`
       }, { quoted: msg });
     }
 
