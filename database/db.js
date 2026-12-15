@@ -23,6 +23,10 @@ db_instance.exec(`
     jid TEXT PRIMARY KEY,
     data TEXT DEFAULT '{}'
   );
+  CREATE TABLE IF NOT EXISTS bot_settings (
+    jid TEXT PRIMARY KEY,
+    prefix TEXT
+  );
 `);
 
 const hierarchy = ["user", "premium", "mod", "coowner", "owner"];
@@ -50,7 +54,13 @@ const stmts = {
   insertBot: db_instance.prepare("INSERT INTO bots (jid, data) VALUES (?, ?)"),
   updateBot: db_instance.prepare("UPDATE bots SET data = ? WHERE jid = ?"),
   getAllBots: db_instance.prepare("SELECT jid, data FROM bots"),
-  deleteBot: db_instance.prepare("DELETE FROM bots WHERE jid = ?")
+  deleteBot: db_instance.prepare("DELETE FROM bots WHERE jid = ?"),
+
+  getBotPrefix: db_instance.prepare("SELECT prefix FROM bot_settings WHERE jid = ?"),
+  setBotPrefix: db_instance.prepare(
+    "INSERT INTO bot_settings (jid, prefix) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET prefix = excluded.prefix"
+  ),
+  delBotPrefix: db_instance.prepare("DELETE FROM bot_settings WHERE jid = ?")
 };
 
 // Migración única: junta las filas viejas con JID completo en la fila por número.
@@ -130,6 +140,9 @@ function getBot(jid) {
   }
   return JSON.parse(row.data);
 }
+
+// Caché del prefijo por bot (evita consultar la DB en cada mensaje)
+const prefixCache = new Map();
 
 export const db = {
   getUser,
@@ -241,6 +254,28 @@ export const db = {
     const group = getGroup(groupJid);
     delete group.primaryBot;
     stmts.updateGroup.run(JSON.stringify(group), groupJid);
+  },
+
+  // 🔣 PREFIJO POR BOT
+  getBotPrefix(botNum) {
+    const key = normalizeJid(botNum);
+    if (prefixCache.has(key)) return prefixCache.get(key);
+    const row = stmts.getBotPrefix.get(key);
+    const value = row?.prefix || null;
+    prefixCache.set(key, value);
+    return value;
+  },
+
+  setBotPrefix(botNum, prefix) {
+    const key = normalizeJid(botNum);
+    stmts.setBotPrefix.run(key, prefix);
+    prefixCache.set(key, prefix);
+  },
+
+  resetBotPrefix(botNum) {
+    const key = normalizeJid(botNum);
+    stmts.delBotPrefix.run(key);
+    prefixCache.set(key, null);
   },
 
   // 👤 NOMBRE DE PERFIL (persistente, sobrevive reinicios)
