@@ -1,119 +1,75 @@
+import fetch from 'node-fetch'
 
-import 'dotenv/config'
-import axios from "axios";
-import { generateWAMessageFromContent, generateWAMessage, delay } from "@whiskeysockets/baileys";
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
-const API_KEY = process.env.ALYACORE_API_KEY;
+async function pinterestSearch(query) {
+  const q = `${query} site:pinterest.com`
 
-if (!API_KEY) {
-  throw new Error("Falta ALYACORE_API_KEY en el archivo .env");
-}
-
-async function sendAlbumMessage(sock, jid, medias, options = {}) {
-  if (medias.length < 2) throw new RangeError("Se necesitan al menos 2 imágenes para un álbum")
-
-  const caption = options.caption || ""
-  const quoted = options.quoted || null
-
-  const album = generateWAMessageFromContent(
-    jid,
-    { messageContextInfo: {}, albumMessage: { expectedImageCount: medias.length } },
-    quoted ? { quoted } : {}
+  const init = await fetch(
+    `https://duckduckgo.com/?q=${encodeURIComponent(q)}&iax=images&ia=images`,
+    { headers: { 'User-Agent': UA } }
   )
 
-  await sock.relayMessage(album.key.remoteJid, album.message, { messageId: album.key.id })
+  const html = await init.text()
+  const match = html.match(/vqd=["']?([^"'&]+)/)
 
-  for (let i = 0; i < medias.length; i++) {
-    const { type, data } = medias[i]
+  if (!match) throw new Error('No se pudo obtener VQD')
 
-    const img = await generateWAMessage(
-      album.key.remoteJid,
-      { [type]: data, ...(i === 0 ? { caption } : {}) },
-      { upload: sock.waUploadToServer }
-    )
-
-    img.message.messageContextInfo = {
-      messageAssociation: { associationType: 1, parentMessageKey: album.key }
+  const res = await fetch(
+    `https://duckduckgo.com/i.js?l=mx-es&o=json&q=${encodeURIComponent(q)}&vqd=${match[1]}&f=,,,,,&p=1`,
+    {
+      headers: {
+        'User-Agent': UA,
+        'Referer': 'https://duckduckgo.com/'
+      }
     }
+  )
 
-    await sock.relayMessage(img.key.remoteJid, img.message, { messageId: img.key.id })
-    await delay(500)
-  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
 
-  return album
+  const json = await res.json()
+
+  return (json.results || [])
+    .filter(r => r.image?.includes('pinimg.com'))
+    .slice(0, 10)
+    .map(item => ({
+      title: item.title || 'Sin título',
+      image: item.image.replace(/\/\d+x\//, '/736x/'),
+      pin: item.url || item.image
+    }))
 }
 
 export default {
-  name: ["pinterest", "pin"],
-  description: "Busca imágenes en Pinterest",
-  category: "dl",
-  ownerOnly: false,
+  name: 'pinterest',
+  command: ['pinterest', 'pin'],
+  category: 'search',
 
-  async run({ sock, from, msg, text, usedPrefix, react, reply }) {
+  async run({ sock, from, msg, args, text, reply }) {
+    const query = text || args?.join(' ')
+
+    if (!query) {
+      return reply('Ejemplo: .pinterest Christian Bale')
+    }
+
     try {
-      await react("⏳")
+      await reply('🔎 Buscando imágenes en Pinterest...')
 
-      if (!text) return await reply({
-        text:
-          `✨ ═══ 🫧 *PINTEREST* 🫧 ═══ ✨\n\n` +
-          `❌ Debes escribir qué buscar.\n\n` +
-          `💡 *Uso:*\n` +
-          `  ✦ ${usedPrefix}pinterest goku\n` +
-          `  ✦ ${usedPrefix}pin anime wallpaper\n\n` +
-          `⚔️ _Yuta Okotsu MD | DuarteXV_`
-      })
+      const results = await pinterestSearch(query)
 
-      await reply({
-        text:
-          `✨ ═══ 🫧 *PINTEREST* 🫧 ═══ ✨\n\n` +
-          `🔍 _Buscando imágenes de_ *${text}*...\n` +
-          `⏳ _Espera un momento..._`
-      })
-
-      const res = await axios.get("https://api.alyacore.xyz/search/pinterest", {
-        params: { query: text, key: API_KEY },
-        timeout: 10000
-      })
-
-      const data = res.data
-
-      if (!data.status || !Array.isArray(data.data) || data.data.length < 2) {
-        return await reply({
-          text:
-            `✨ ═══ 🫧 *PINTEREST* 🫧 ═══ ✨\n\n` +
-            `❌ No se encontraron imágenes para *${text}*.\n\n` +
-            `⚔️ _Yuta Okotsu MD | DuarteXV_`
-        })
+      if (!results.length) {
+        return reply('❌ No se encontraron imágenes.')
       }
 
-      const total = Math.min(data.data.length, 10)
-
-      const images = data.data.slice(0, total).map(img => ({
-        type: "image",
-        data: { url: img.hd }
-      }))
-
-      const caption =
-        `✨ ═══ 🫧 *PINTEREST* 🫧 ═══ ✨\n\n` +
-        `🔎 *Búsqueda:* ${text}\n` +
-        `🖼️ *Imágenes:* ${total}\n\n` +
-        `⚔️ _Yuta Okotsu MD | DuarteXV_`
-
-      await sendAlbumMessage(sock, from, images, { caption, quoted: msg })
-
-      await react("✅")
+      for (const [i, item] of results.entries()) {
+        await sock.sendMessage(from, {
+          image: { url: item.image },
+          caption: `「 PINTEREST 」\n\n📌 ${item.title}\n🔗 ${item.pin}\n\n📷 ${i + 1}/${results.length}`
+        }, { quoted: msg })
+      }
 
     } catch (error) {
-      await react("❌")
-
-      await reply({
-        text:
-          `✨ ═══ 🫧 *PINTEREST* 🫧 ═══ ✨\n\n` +
-          `❌ *Error:* ${error.message}\n\n` +
-          `⚔️ _Yuta Okotsu MD | DuarteXV_`
-      })
-
-      console.error("Error en pinterest:", error)
+      console.error('[PINTEREST]', error)
+      return reply(`❌ Error: ${error.message}`)
     }
   }
 }
