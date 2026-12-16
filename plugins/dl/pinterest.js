@@ -11,12 +11,16 @@ async function pinterestSearch(query) {
     }
   )
 
-  if (!init.ok) throw new Error(`Error inicial: HTTP ${init.status}`)
+  if (!init.ok) {
+    throw new Error(`Error inicial: HTTP ${init.status}`)
+  }
 
   const html = await init.text()
   const match = html.match(/vqd=["']?([^"'&]+)/)
 
-  if (!match) throw new Error('No se pudo obtener el token VQD')
+  if (!match) {
+    throw new Error('No se pudo obtener el token VQD')
+  }
 
   const res = await fetch(
     `https://duckduckgo.com/i.js?l=mx-es&o=json&q=${encodeURIComponent(q)}&vqd=${match[1]}&f=,,,,,&p=1`,
@@ -28,7 +32,9 @@ async function pinterestSearch(query) {
     }
   )
 
-  if (!res.ok) throw new Error(`Error de búsqueda: HTTP ${res.status}`)
+  if (!res.ok) {
+    throw new Error(`Error de búsqueda: HTTP ${res.status}`)
+  }
 
   const json = await res.json()
 
@@ -43,15 +49,18 @@ async function pinterestSearch(query) {
 }
 
 export default {
-  name: 'pinterest',
-  command: ['pinterest', 'pin'],
-  category: 'search',
+  name: ['pinterest', 'pin'],
+  category: 'dl',
 
   async run({ sock, from, msg, args, text, reply }) {
     const query = (text || args?.join(' ') || '').trim()
 
     if (!query) {
-      return reply('Ejemplo: .pinterest Christian Bale')
+      return reply(
+        '「 PINTEREST 」\n\n' +
+        '❌ Escribe lo que deseas buscar.\n\n' +
+        'Ejemplo: .pinterest Christian Bale'
+      )
     }
 
     try {
@@ -60,21 +69,20 @@ export default {
       const results = await pinterestSearch(query)
 
       if (!results.length) {
-        return reply('❌ No se encontraron imágenes de Pinterest.')
+        return reply('❌ No se encontraron imágenes.')
       }
 
-      for (let i = 0; i < results.length; i++) {
-        const item = results[i]
+      const album = results.map(item => ({
+        image: { url: item.image },
+        caption: `📌 ${item.title}\n🔗 ${item.pin}`
+      }))
 
-        await sock.sendMessage(
-          from,
-          {
-            image: { url: item.image },
-            caption: `「 PINTEREST 」\n\n📌 ${item.title}\n🔗 ${item.pin}\n\n📷 ${i + 1}/${results.length}`
-          },
-          { quoted: msg }
-        )
-      }
+      await sock.sendMessage(
+        from,
+        { album },
+        { quoted: msg }
+      )
+
     } catch (error) {
       console.error('[PINTEREST]', error)
       return reply(`❌ Error: ${error.message}`)
