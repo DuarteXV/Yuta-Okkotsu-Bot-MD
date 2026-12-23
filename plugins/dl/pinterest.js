@@ -476,9 +476,7 @@ export default {
         );
       }
 
-      await reply(
-        `🔎 Buscando *${query}*...\nObjetivo: ${limit} imágenes`
-      );
+      await reply(`🔎 Buscando *${query}*...`);
 
       const result = await searchPinterest(
         query,
@@ -495,12 +493,9 @@ export default {
       }
 
       const images = [];
-      let checked = 0;
 
       for (const url of result.urls) {
         if (images.length >= limit) break;
-
-        checked++;
 
         const buffer = await getImage(url);
 
@@ -520,40 +515,28 @@ export default {
         await react?.("❌");
 
         return reply(
-          "❌ Ninguna imagen pudo descargarse.\n" +
-          `URLs encontradas: ${result.total}`
+          "❌ No se pudieron descargar imágenes para esa búsqueda."
         );
       }
 
-      await reply(
-        `📥 Descarga completada: ${images.length}/${limit}\n` +
-        `🔎 URLs encontradas: ${result.total}\n` +
-        `🧪 URLs comprobadas: ${checked}`
-      );
+      const caption =
+        `📌 Pinterest: ${query}\n🖼️ ${images.length} imágenes`;
 
       if (images.length >= 2) {
         try {
           await sendAlbum(sock, from, images, {
             quoted: msg,
-            caption: `📌 Pinterest: ${query}\n🖼️ ${images.length} imágenes`
+            caption
           });
         } catch (error) {
           console.error("ALBUM ERROR:", error);
-
-          await reply(
-            `⚠️ Falló el álbum: ${error.message}\nEnviando individualmente...`
-          );
 
           for (let i = 0; i < images.length; i++) {
             await sock.sendMessage(
               from,
               {
                 image: images[i],
-                ...(i === 0
-                  ? {
-                      caption: `📌 Pinterest: ${query}`
-                    }
-                  : {})
+                ...(i === 0 ? { caption } : {})
               },
               {
                 quoted: msg
@@ -568,7 +551,7 @@ export default {
           from,
           {
             image: images[0],
-            caption: `📌 Pinterest: ${query}`
+            caption
           },
           {
             quoted: msg
