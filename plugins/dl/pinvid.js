@@ -300,8 +300,8 @@ async function downloadVideo(url) {
 export default {
   name: ['pinvid'],
   description: 'Busca y descarga videos de Pinterest',
-  category: 'search',
-  ownerOnly: true,
+  category: 'dl',
+  ownerOnly: false,
 
   async run({ sock, from, msg, text, args, reply, react }) {
     const raw = String(text || args?.join(' ') || '').trim()
