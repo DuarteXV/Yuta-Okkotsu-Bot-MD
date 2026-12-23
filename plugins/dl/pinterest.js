@@ -33,8 +33,6 @@ function cookiesFrom(res) {
   return raw.map(c => c.split(";")[0]).join("; ");
 }
 
-/* ───────── PIN DIRECTO ───────── */
-
 function parsePinHtml(html) {
   const info = {
     title: null,
@@ -159,8 +157,6 @@ async function getRelated(finalUrl, cookies, count) {
   return parseRelated(await res.json()).slice(0, count);
 }
 
-/* ───────── DESCARGA DE IMÁGENES ───────── */
-
 function imageVariants(url) {
   const variants = [
     url,
@@ -213,8 +209,6 @@ function toThumb(url) {
   );
 }
 
-/* ───────── BÚSQUEDA PINTEREST ───────── */
-
 async function searchPinterest(query, limit = 10) {
   const host = "https://www.pinterest.com";
 
@@ -254,7 +248,6 @@ async function searchPinterest(query, limit = 10) {
     _: String(Date.now())
   });
 
-  let json = null;
   let results = [];
 
   try {
@@ -278,8 +271,7 @@ async function searchPinterest(query, limit = 10) {
     );
 
     if (res.ok) {
-      json = await res.json();
-
+      const json = await res.json();
       results =
         json?.resource_response?.data?.results || [];
     }
@@ -297,7 +289,6 @@ async function searchPinterest(query, limit = 10) {
     if (url) found.add(toThumb(url));
   }
 
-  // Respaldo HTML
   const regex =
     /https:\/\/i\.pinimg\.com\/(?:originals|\d+x)\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{2}\/([0-9a-f]{32})\.(?:jpg|jpeg|png|webp)/gi;
 
@@ -309,12 +300,9 @@ async function searchPinterest(query, limit = 10) {
 
   return {
     urls: [...found],
-    json,
     total: found.size
   };
 }
-
-/* ───────── ÁLBUM ───────── */
 
 async function sendAlbum(sock, jid, buffers, { quoted, caption }) {
   const album = generateWAMessageFromContent(
@@ -367,11 +355,9 @@ async function sendAlbum(sock, jid, buffers, { quoted, caption }) {
   }
 }
 
-/* ───────── COMANDO ───────── */
-
 export default {
-  name: ["prueba"],
-  description: "Pinterest: link, tags y JSON",
+  name: ["pin", "pinterest"],
+  description: "Pinterest: links y búsqueda por tags",
   category: "search",
   ownerOnly: true,
 
@@ -381,10 +367,10 @@ export default {
     if (!raw) {
       return reply(
         "*Uso:*\n" +
-        "• .prueba <link del pin> [relacionados 0-5]\n" +
-        "• .prueba kaiser blue lock\n" +
-        "• .prueba kaiser x10\n" +
-        "• .prueba kaiser json\n"
+        "• .pin kaiser blue lock\n" +
+        "• .pinterest kaiser blue lock\n" +
+        "• .pin https://www.pinterest.com/pin/...\n" +
+        "• .pinterest https://pin.it/..."
       );
     }
 
@@ -394,8 +380,6 @@ export default {
       const link = raw
         .split(/\s+/)
         .find(a => /pinterest\.|pin\.it/i.test(a));
-
-      /* ───────── MODO LINK ───────── */
 
       if (link) {
         const n = Math.min(
@@ -479,29 +463,16 @@ export default {
         return;
       }
 
-      /* ───────── MODO TAGS ───────── */
-
-      const jsonMode = /\bjson\b/i.test(raw);
-      const countMatch = raw.match(/\bx(\d{1,2})\b/i);
-
-      const limit = Math.min(
-        Math.max(
-          parseInt(countMatch?.[1] || "10", 10),
-          1
-        ),
-        10
-      );
+      const limit = 10;
 
       const query = raw
-        .replace(/\bx\d{1,2}\b/i, "")
-        .replace(/\bjson\b/gi, "")
         .replace(/,/g, " ")
         .replace(/\s+/g, " ")
         .trim();
 
       if (!query) {
         return reply(
-          "Escribe al menos un tag. Ej: .prueba kaiser"
+          "Escribe al menos un tag. Ej: .pin kaiser"
         );
       }
 
@@ -514,23 +485,6 @@ export default {
         limit
       );
 
-      /* ───────── MODO JSON ───────── */
-
-      if (jsonMode) {
-        const output = {
-          query,
-          total: result.total,
-          results: result.urls,
-          pinterest_response: result.json
-        };
-
-        return reply(
-          "```json\n" +
-          JSON.stringify(output, null, 2).slice(0, 15000) +
-          "\n```"
-        );
-      }
-
       if (!result.urls.length) {
         await react?.("❌");
 
@@ -539,8 +493,6 @@ export default {
           "Puede estar solicitando login o captcha."
         );
       }
-
-      /* ───────── VALIDAR Y DESCARGAR ───────── */
 
       const images = [];
       let checked = 0;
@@ -578,8 +530,6 @@ export default {
         `🔎 URLs encontradas: ${result.total}\n` +
         `🧪 URLs comprobadas: ${checked}`
       );
-
-      /* ───────── ENVÍO ───────── */
 
       if (images.length >= 2) {
         try {
@@ -629,7 +579,7 @@ export default {
       await react?.("✅");
 
     } catch (error) {
-      console.error("PRUEBA PINTEREST:", error);
+      console.error("PINTEREST:", error);
 
       await reply(
         `❌ Error en el scraper.\n\nDetalle: ${error.message}`
