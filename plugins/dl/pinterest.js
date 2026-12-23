@@ -295,8 +295,8 @@ async function sendAlbum(sock, jid, buffers, { quoted, caption }) {
 export default {
   name: ["pin"],
   description: "Busca y descarga imágenes de Pinterest",
-  category: "search",
-  ownerOnly: true,
+  category: "dl",
+  ownerOnly: false,
 
   async run({ sock, from, msg, text, args, reply, react }) {
     const raw = String(text || args?.join(" ") || "").trim();
