@@ -1,5 +1,10 @@
 
-import { delay } from '@whiskeysockets/baileys'
+import {
+  generateWAMessageFromContent,
+  generateWAMessage,
+  delay
+} from '@whiskeysockets/baileys'
+
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import fs from 'fs/promises'
@@ -13,6 +18,8 @@ const UA =
 
 const HOST = 'https://www.pinterest.com'
 const LIMIT = 5
+
+/* ───────── UTILIDADES ───────── */
 
 function cookiesFrom(res) {
   const raw = res.headers.getSetCookie?.() || []
@@ -67,6 +74,8 @@ function extractVideoUrls(text) {
   return [...found]
 }
 
+/* ───────── ANALIZAR DATOS ───────── */
+
 function inspectObject(
   obj,
   debug = {},
@@ -108,34 +117,23 @@ function inspectObject(
 
 function parseVideoData(html, pins = []) {
   const videos = new Set()
-  const debug = []
 
   for (const url of extractVideoUrls(html)) {
     videos.add(url)
   }
 
   for (const pin of pins) {
-    const fields = {}
-    const result = inspectObject(pin, fields)
+    const result = inspectObject(pin)
 
     for (const url of result.found) {
       videos.add(url)
     }
-
-    debug.push({
-      id: pin.id || null,
-      title: pin.title || null,
-      videoFields: fields
-    })
   }
 
-  return {
-    videos: [...videos],
-    debug
-  }
+  return [...videos]
 }
 
-/* ───────── BÚSQUEDA DE VIDEOS ───────── */
+/* ───────── BÚSQUEDA ───────── */
 
 async function searchPinterestVideos(query, limit = LIMIT) {
   const sourceUrl =
@@ -205,17 +203,16 @@ async function searchPinterestVideos(query, limit = LIMIT) {
     console.error('PINTEREST SEARCH:', error.message)
   }
 
-  const parsed = parseVideoData(html, pins)
+  const videos = parseVideoData(html, pins)
 
   return {
     query,
     totalPins: pins.length,
-    totalVideos: parsed.videos.length,
-    videos: parsed.videos.slice(0, limit)
+    videos: videos.slice(0, limit)
   }
 }
 
-/* ───────── EXTRAER VIDEO DE URL ───────── */
+/* ───────── URL DIRECTA ───────── */
 
 async function resolvePinterestUrl(url) {
   const page = await fetch(url, {
@@ -233,21 +230,21 @@ async function resolvePinterestUrl(url) {
   const finalUrl = page.url
   const html = await page.text()
 
-  const parsed = parseVideoData(html)
+  const videos = parseVideoData(html)
 
-  if (!parsed.videos.length) {
+  if (!videos.length) {
     throw new Error(
-      'No se encontró el video en el HTML del pin. Puede requerir otra forma de acceso.'
+      'No se encontró el video en el HTML del pin. Pinterest podría requerir otra forma de acceso.'
     )
   }
 
   return {
-    video: parsed.videos[0],
+    video: videos[0],
     pinUrl: finalUrl
   }
 }
 
-/* ───────── DESCARGAR VIDEO ───────── */
+/* ───────── DESCARGA ───────── */
 
 async function downloadVideo(url) {
   const directory = await fs.mkdtemp(
@@ -292,6 +289,66 @@ async function downloadVideo(url) {
       recursive: true,
       force: true
     }).catch(() => {})
+  }
+}
+
+/* ───────── ÁLBUM DE VIDEOS ───────── */
+
+async function sendVideoAlbum(sock, jid, videos, quoted, query) {
+  const album = generateWAMessageFromContent(
+    jid,
+    {
+      messageContextInfo: {},
+      albumMessage: {
+        expectedVideoCount: videos.length
+      }
+    },
+    quoted ? { quoted } : {}
+  )
+
+  await sock.relayMessage(
+    jid,
+    album.message,
+    {
+      messageId: album.key.id
+    }
+  )
+
+  for (let i = 0; i < videos.length; i++) {
+    const video = await generateWAMessage(
+      jid,
+      {
+        video: videos[i],
+        mimetype: 'video/mp4',
+        ...(i === 0
+          ? {
+              caption:
+                `🎥 Pinterest: ${query}\n` +
+                `📹 ${videos.length} videos`
+            }
+          : {})
+      },
+      {
+        upload: sock.waUploadToServer
+      }
+    )
+
+    video.message.messageContextInfo = {
+      messageAssociation: {
+        associationType: 1,
+        parentMessageKey: album.key
+      }
+    }
+
+    await sock.relayMessage(
+      jid,
+      video.message,
+      {
+        messageId: video.key.id
+      }
+    )
+
+    await delay(700)
   }
 }
 
@@ -383,7 +440,7 @@ export default {
         )
       }
 
-      /* ───────── DESCARGA ───────── */
+      /* ───────── DESCARGAR ───────── */
 
       const downloaded = []
 
@@ -418,24 +475,56 @@ export default {
         )
       }
 
-      /* ───────── ENVÍO ───────── */
+      /* ───────── ENVIAR ÁLBUM ───────── */
 
-      for (let i = 0; i < downloaded.length; i++) {
+      if (downloaded.length >= 2) {
+        try {
+          await sendVideoAlbum(
+            sock,
+            from,
+            downloaded,
+            msg,
+            query
+          )
+
+        } catch (error) {
+          console.error('VIDEO ALBUM ERROR:', error)
+
+          await reply(
+            '⚠️ No se pudo crear el álbum. Enviando videos individualmente...'
+          )
+
+          for (let i = 0; i < downloaded.length; i++) {
+            await sock.sendMessage(
+              from,
+              {
+                video: downloaded[i],
+                mimetype: 'video/mp4',
+                caption: i === 0
+                  ? `🎥 Pinterest: ${query}`
+                  : ''
+              },
+              {
+                quoted: msg
+              }
+            )
+
+            await delay(1200)
+          }
+        }
+
+      } else {
         await sock.sendMessage(
           from,
           {
-            video: downloaded[i],
+            video: downloaded[0],
             mimetype: 'video/mp4',
-            caption: i === 0
-              ? `🎥 Pinterest: ${query}\n📹 ${downloaded.length} videos`
-              : ''
+            caption: `🎥 Pinterest: ${query}`
           },
           {
             quoted: msg
           }
         )
-
-        await delay(1200)
       }
 
       await react?.('✅')
