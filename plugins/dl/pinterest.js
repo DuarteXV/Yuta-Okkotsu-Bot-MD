@@ -1,3 +1,4 @@
+
 import { generateWAMessageFromContent, generateWAMessage, delay } from '@whiskeysockets/baileys'
 
 const HOST = 'https://www.pinterest.com'
@@ -7,9 +8,7 @@ const LIMIT = 10
 const BASE_HEADERS = {
   'User-Agent': UA,
   'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-  Accept: 'text/html,application/json',
-  'Sec-Fetch-Site': 'same-origin',
-  'Sec-Fetch-Mode': 'cors'
+  Accept: 'text/html,application/json'
 }
 
 function cleanText(text = '') {
@@ -19,10 +18,6 @@ function cleanText(text = '') {
     .replace(/&amp;/g, '&')
     .replace(/\\u0026/g, '&')
     .replace(/\\\//g, '/')
-}
-
-function normalizeUrl(url = '') {
-  return cleanText(url).replace(/&amp;/g, '&')
 }
 
 function isPinterestUrl(value) {
@@ -67,12 +62,10 @@ function createCookieJar() {
 }
 
 async function request(url, options = {}) {
-  const response = await fetch(url, {
+  return fetch(url, {
     ...options,
     signal: AbortSignal.timeout(30000)
   })
-
-  return response
 }
 
 async function createSession(url) {
@@ -92,7 +85,6 @@ async function createSession(url) {
   }
 
   const html = await response.text()
-
   return { jar, html }
 }
 
@@ -100,14 +92,12 @@ function getImage(data, depth = 0) {
   if (!data || depth > 12) return null
 
   if (typeof data === 'string') {
-    const url = normalizeUrl(data)
+    const url = cleanText(data)
 
     if (
       url.includes('i.pinimg.com') &&
       /\.(jpg|jpeg|png|webp)(\?|$)/i.test(url)
-    ) {
-      return url
-    }
+    ) return url
 
     return null
   }
@@ -123,7 +113,7 @@ function getImage(data, depth = 0) {
       images['736x']?.url ||
       images['600x']?.url
 
-    if (best) return normalizeUrl(best)
+    if (best) return cleanText(best)
   }
 
   for (const value of Object.values(data)) {
@@ -146,14 +136,12 @@ function extractImages(html) {
     let match
 
     while ((match = pattern.exec(html)) !== null) {
-      let url = normalizeUrl(match[1] || match[0])
+      let url = cleanText(match[1] || match[0])
       url = url.replace(/[\\]+/g, '')
 
       if (!url.includes('i.pinimg.com')) continue
 
       url = url.replace(/\/\d+x\//, '/originals/')
-      url = url.replace(/&amp;/g, '&')
-
       images.add(url)
     }
   }
@@ -186,11 +174,7 @@ function extractFromHtml(html) {
   const data = extractInitialData(html)
 
   if (data) {
-    const serialized = JSON.stringify(data)
-
-    for (const url of extractImages(serialized)) {
-      images.push(url)
-    }
+    images.push(...extractImages(JSON.stringify(data)))
   }
 
   return [...new Set(images)]
@@ -203,7 +187,6 @@ async function searchPinterest(query, limit = LIMIT) {
   const { jar, html } = await createSession(searchUrl)
 
   let images = []
-
   const csrf = jar.get('csrftoken')
 
   try {
@@ -256,28 +239,44 @@ async function getPin(url) {
   }
 
   const { html } = await createSession(url)
-  const images = extractFromHtml(html)
-
-  return [...new Set(images)].slice(0, LIMIT)
+  return extractFromHtml(html).slice(0, LIMIT)
 }
 
 async function downloadImage(url) {
-  const response = await request(url, {
+  const response = await fetch(url, {
     headers: {
-      ...BASE_HEADERS,
+      'User-Agent': UA,
       Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-      Referer: HOST + '/'
-    }
+      'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+      Referer: 'https://www.pinterest.com/',
+      'Sec-Fetch-Dest': 'image',
+      'Sec-Fetch-Mode': 'no-cors',
+      'Sec-Fetch-Site': 'cross-site'
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(30000)
   })
 
   if (!response.ok) {
-    throw new Error(`Error descargando imagen: HTTP ${response.status}`)
+    console.log('[PIN CDN]', {
+      url,
+      status: response.status,
+      type: response.headers.get('content-type'),
+      server: response.headers.get('server')
+    })
+
+    const body = await response.text().catch(() => '')
+
+    throw new Error(
+      `Error descargando imagen: HTTP ${response.status}` +
+      (body ? ` · ${body.slice(0, 100)}` : '')
+    )
   }
 
   const type = response.headers.get('content-type') || ''
 
   if (!type.startsWith('image/')) {
-    throw new Error('Pinterest no devolvió un archivo de imagen.')
+    throw new Error(`Respuesta no válida del CDN: ${type}`)
   }
 
   const buffer = Buffer.from(await response.arrayBuffer())
@@ -360,7 +359,6 @@ export default {
       }
 
       await sendAlbum(sock, from, images, msg, caption)
-
       await react('✅')
     } catch (error) {
       console.error('[PIN ERROR]', error)
