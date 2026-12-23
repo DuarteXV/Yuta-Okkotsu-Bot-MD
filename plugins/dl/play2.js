@@ -13,17 +13,13 @@ const USER_AGENT =
   'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/157.0.8103.50 ' +
   'Mobile Safari/537.36'
 
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+
 const PAUSA_MS = 500
 const LIMIT_MB = 80
 
 const dormir = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-/*
- * La captura no incluye ninguna petición al CDN (dl04.yt-dl.click), así que
- * sus cabeceras no están verificadas. Se prueban en orden y se recuerda la
- * que devuelva 200. La URL del túnel lleva exp/sig/sec/iv, por lo que se pide
- * una nueva si todas las variantes fallan con la misma URL.
- */
 const VARIANTES_DESCARGA = [
   {
     nombre: 'referer+origin',
@@ -46,7 +42,10 @@ const VARIANTES_DESCARGA = [
   },
   {
     nombre: 'minimo',
-    headers: { Accept: '*/*', 'User-Agent': USER_AGENT }
+    headers: {
+      Accept: '*/*',
+      'User-Agent': USER_AGENT
+    }
   }
 ]
 
@@ -72,6 +71,55 @@ function idDeVideo(entrada) {
   throw new Error('Enlace o ID de YouTube no válido')
 }
 
+async function buscarYouTube(query, limite = 5) {
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=es`
+
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': UA,
+      'Accept-Language': 'es-ES,es;q=0.9',
+      Cookie: 'CONSENT=YES+1; SOCS=CAI'
+    }
+  })
+
+  if (!res.ok) throw new Error(`YouTube respondió HTTP ${res.status}`)
+
+  const html = await res.text()
+  const m = html.match(/var ytInitialData\s*=\s*(\{.+?\});<\/script>/s)
+
+  if (!m) throw new Error('No se pudo leer la página de YouTube')
+
+  const data = JSON.parse(m[1])
+
+  const secciones =
+    data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || []
+
+  const resultados = []
+
+  for (const sec of secciones) {
+    for (const item of sec?.itemSectionRenderer?.contents || []) {
+      const v = item.videoRenderer
+
+      if (!v?.videoId || !v.lengthText) continue
+
+      resultados.push({
+        id: v.videoId,
+        titulo: v.title?.runs?.[0]?.text || 'Sin título',
+        canal: v.ownerText?.runs?.[0]?.text || 'Desconocido',
+        duracion: v.lengthText?.simpleText || '--:--',
+        vistas: v.viewCountText?.simpleText || '',
+        fecha: v.publishedTimeText?.simpleText || '',
+        url: `https://youtu.be/${v.videoId}`,
+        thumb: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`
+      })
+
+      if (resultados.length >= limite) return resultados
+    }
+  }
+
+  return resultados
+}
+
 function nombreSeguro(nombre) {
   return (
     String(nombre ?? 'video')
@@ -90,13 +138,19 @@ async function pedir(url, opciones = {}, { timeout = 30000, intentos = 3 } = {})
     const timer = setTimeout(() => ctrl.abort(), timeout)
 
     try {
-      const res = await fetch(url, { ...opciones, signal: ctrl.signal })
+      const res = await fetch(url, {
+        ...opciones,
+        signal: ctrl.signal
+      })
+
       clearTimeout(timer)
 
       if (res.status === 429 || res.status >= 500) {
         ultimoError = new Error(`HTTP ${res.status}`)
+
         const reset = Number(res.headers.get('ratelimit-reset'))
         const espera = reset ? Math.min(reset * 1000, 15000) : 1000 * 2 ** i
+
         if (i < intentos - 1) await dormir(espera)
         continue
       }
@@ -105,6 +159,7 @@ async function pedir(url, opciones = {}, { timeout = 30000, intentos = 3 } = {})
     } catch (e) {
       clearTimeout(timer)
       ultimoError = e
+
       if (i < intentos - 1) await dormir(1200 * (i + 1))
     }
   }
@@ -131,19 +186,23 @@ async function firma(videoId) {
   }
 
   let datos
+
   try {
     datos = JSON.parse(texto)
   } catch {
     throw new Error('Respuesta de firma inválida')
   }
 
-  if (!datos?.key) throw new Error('No se recibió la firma de conversión')
+  if (!datos?.key) {
+    throw new Error('No se recibió la firma de conversión')
+  }
 
   return datos.key
 }
 
 async function convertir({ videoId, calidad = '720' }) {
   const cuerpo = new URLSearchParams()
+
   cuerpo.append('link', `https://youtu.be/${videoId}`)
   cuerpo.append('format', 'mp4')
   cuerpo.append('audioBitrate', '128')
@@ -173,6 +232,7 @@ async function convertir({ videoId, calidad = '720' }) {
 
     if (res.ok) {
       let datos
+
       try {
         datos = JSON.parse(texto)
       } catch {
@@ -210,7 +270,9 @@ async function volcar(res, destino) {
   try {
     for (;;) {
       const { done, value } = await lector.read()
+
       if (done) break
+
       await fh.write(value)
       bytes += value.length
     }
@@ -224,11 +286,6 @@ async function volcar(res, destino) {
   return bytes
 }
 
-/**
- * 2 rondas como máximo: cada ronda pide UNA conversión y prueba todas las
- * variantes de cabeceras contra esa misma URL. Si todas fallan se reconvierte
- * (la URL puede haberse invalidado o caducado).
- */
 async function descargarVideo({ videoId, calidad, destino }) {
   const orden =
     varianteGanadora === null
@@ -242,21 +299,24 @@ async function descargarVideo({ videoId, calidad, destino }) {
   let conversion = null
 
   for (let ronda = 0; ronda < 2; ronda++) {
-    try {
-      conversion = await convertir({ videoId, calidad })
-    } catch (e) {
-      throw e
-    }
+    conversion = await convertir({ videoId, calidad })
 
     for (const idx of orden) {
       const variante = VARIANTES_DESCARGA[idx]
 
       let res
+
       try {
         res = await pedir(
           conversion.url,
-          { method: 'GET', headers: variante.headers },
-          { timeout: 180000, intentos: 1 }
+          {
+            method: 'GET',
+            headers: variante.headers
+          },
+          {
+            timeout: 180000,
+            intentos: 1
+          }
         )
       } catch (e) {
         ultimoError = e
@@ -267,20 +327,20 @@ async function descargarVideo({ videoId, calidad, destino }) {
 
       if (!res.ok || !res.body || /^text\/html/i.test(tipo)) {
         const muestra = await res.text().catch(() => '')
+
         ultimoError = new Error(
           `HTTP ${res.status}${tipo ? ` (${tipo})` : ''}` +
-            (muestra
-              ? ` · ${muestra.replace(/\s+/g, ' ').slice(0, 180)}`
-              : '')
+          (muestra ? ` · ${muestra.replace(/\s+/g, ' ').slice(0, 180)}` : '')
         )
+
         continue
       }
 
       let bytes
+
       try {
         bytes = await volcar(res, destino)
       } catch (e) {
-        await res.body.cancel?.().catch?.(() => {})
         ultimoError = e
         continue
       }
@@ -310,7 +370,7 @@ async function descargarVideo({ videoId, calidad, destino }) {
 
 export default {
   name: ['play2'],
-  description: 'Descarga vídeos de YouTube mediante Y2mate',
+  description: 'Busca y descarga vídeos de YouTube mediante Y2mate',
   category: 'dl',
   ownerOnly: false,
 
@@ -322,7 +382,7 @@ export default {
 
       if (!entrada) {
         return reply({
-          text: '✧ Ingresa un enlace o ID de YouTube\n\nEjemplo: .y2matevideo https://youtu.be/VIDEO_ID'
+          text: '✧ Usa: .play2 nombre de canción o artista\n✧ También puedes enviar un enlace de YouTube.'
         })
       }
 
@@ -333,12 +393,30 @@ export default {
         calidad = partes.shift()
       }
 
-      const url = partes.join(' ')
-      if (!url) return reply({ text: '✧ Ingresa un enlace de YouTube' })
+      const consulta = partes.join(' ')
+
+      if (!consulta) {
+        return reply({ text: '✧ Ingresa un enlace o nombre de vídeo.' })
+      }
 
       await react('🔍')
 
-      const videoId = idDeVideo(url)
+      let videoId
+      let tituloBusqueda = null
+
+      try {
+        videoId = idDeVideo(consulta)
+      } catch {
+        const resultados = await buscarYouTube(consulta, 5)
+
+        if (!resultados.length) {
+          await react('❌')
+          return reply({ text: '🍂 No se encontraron resultados en YouTube.' })
+        }
+
+        videoId = resultados[0].id
+        tituloBusqueda = resultados[0].titulo
+      }
 
       await react('⏳')
 
@@ -353,9 +431,9 @@ export default {
         destino: archivo
       })
 
-      const titulo = nombreSeguro(conversion.filename.replace(/\.mp4$/i, ''))
+      const nombre = tituloBusqueda || conversion.filename
+      const titulo = nombreSeguro(nombre.replace(/\.mp4$/i, ''))
       const pesoMB = total / 1024 / 1024
-
       const caption = `> ${titulo} (${pesoMB.toFixed(2)} MB)`
 
       const buffer = await fs.readFile(archivo)
@@ -387,10 +465,13 @@ export default {
 
       await react('✅')
     } catch (error) {
+      console.error('[PLAY2 ERROR]', error)
       await react('❌')
       await reply({ text: `❌ Error: ${error.message}` })
     } finally {
-      if (archivo) await fs.unlink(archivo).catch(() => {})
+      if (archivo) {
+        await fs.unlink(archivo).catch(() => {})
+      }
     }
   }
 }
