@@ -1,347 +1,646 @@
-
 import {
-  generateWAMessageFromContent,
-  generateWAMessage,
-  delay
-} from '@whiskeysockets/baileys'
+generateWAMessageFromContent,
+generateWAMessage,
+delay
+} from "@whiskeysockets/baileys";
 
-const HOST = 'https://www.pinterest.com'
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-const LIMIT = 10
+const UA =
+"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const BASE_HEADERS = {
-  'User-Agent': UA,
-  'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-  Accept: 'text/html,application/json'
+const RELATED_HASH =
+"22d4b5f01f07c1be71875fc3555a98a630cb701ea7090b818d4dc456325515e6";
+
+const LD_RE =
+/<script[^>]+type="application/ld+json"[^>]>([\s\S]?)</script>/g;
+
+const PIN_ID_RE = //pin/(\d+)/;
+
+function decodeHTML(s) {
+return String(s || "")
+.replace(/"/g, '"')
+.replace(/"/g, '"')
+.replace(/&/g, "&")
+.replace(/'/g, "'")
+.replace(/</g, "<")
+.replace(/>/g, ">");
 }
 
-function cleanText(text = '') {
-  return String(text)
-    .replace(/\\u002F/g, '/')
-    .replace(/\\u003D/g, '=')
-    .replace(/&amp;/g, '&')
-    .replace(/\\u0026/g, '&')
-    .replace(/\\\//g, '/')
+function cookiesFrom(res) {
+const raw = res.headers.getSetCookie?.() || [];
+return raw.map(c => c.split(";")[0]).join("; ");
 }
 
-function isPinterestUrl(value) {
-  try {
-    const hostname = new URL(value).hostname.toLowerCase()
+/* ───────── PIN DIRECTO ───────── */
 
-    return hostname === 'pinterest.com' ||
-      hostname.endsWith('.pinterest.com') ||
-      hostname === 'pin.it'
-  } catch {
-    return false
-  }
+function parsePinHtml(html) {
+const info = {
+title: null,
+author: null,
+image: null,
+date: null
+};
+
+for (const m of html.matchAll(LD_RE)) {
+let data;
+
+try {  
+  data = JSON.parse(m[1]);  
+} catch {  
+  continue;  
+}  
+
+for (const it of Array.isArray(data) ? data : [data]) {  
+  if (it && it["@type"] === "SocialMediaPosting") {  
+    const a = it.author || {};  
+
+    return {  
+      title: it.headline || null,  
+      author: a.alternateName || a.name || null,  
+      image: it.image || null,  
+      date: it.datePublished || null  
+    };  
+  }  
 }
 
-function createCookieJar() {
-  const cookies = new Map()
-
-  return {
-    update(response) {
-      const setCookies = response.headers.getSetCookie?.() || []
-      const fallback = response.headers.get('set-cookie')
-
-      for (const cookie of setCookies.length ? setCookies : fallback ? [fallback] : []) {
-        const part = cookie.split(';')[0]
-        const index = part.indexOf('=')
-
-        if (index > 0) {
-          cookies.set(
-            part.slice(0, index).trim(),
-            part.slice(index + 1).trim()
-          )
-        }
-      }
-    },
-
-    get(name) {
-      return cookies.get(name)
-    },
-
-    header() {
-      return [...cookies.entries()]
-        .map(([key, value]) => `${key}=${value}`)
-        .join('; ')
-    }
-  }
 }
 
-async function request(url, options = {}) {
-  return fetch(url, {
-    ...options,
-    signal: AbortSignal.timeout(30000)
-  })
+const og = html.match(
+/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/
+);
+
+if (og) {
+info.image = decodeHTML(og[1]).replace(
+"/736x/",
+"/originals/"
+);
 }
 
-async function createSession(url) {
-  const jar = createCookieJar()
+const ot = html.match(
+/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/
+);
 
-  const response = await request(url, {
-    headers: {
-      ...BASE_HEADERS,
-      Referer: `${HOST}/`
-    }
-  })
+if (ot) info.title = decodeHTML(ot[1]);
 
-  jar.update(response)
-
-  if (!response.ok) {
-    throw new Error(`Pinterest respondió HTTP ${response.status}`)
-  }
-
-  const html = await response.text()
-
-  return { jar, html }
+return info;
 }
 
-function getImage(data, depth = 0) {
-  if (!data || depth > 12) return null
+function parseRelated(payload) {
+const edges =
+payload?.data?.v3RelatedPinsForPinSeoQuery?.data
+?.connection?.edges || [];
 
-  if (typeof data === 'string') {
-    const url = cleanText(data)
-
-    if (
-      url.includes('i.pinimg.com') &&
-      /\.(jpg|jpeg|png|webp)(\?|$)/i.test(url)
-    ) {
-      return url
-    }
-
-    return null
-  }
-
-  if (typeof data !== 'object') return null
-
-  if (data.images) {
-    const images = data.images
-
-    const best =
-      images.orig?.url ||
-      images['1200x']?.url ||
-      images['736x']?.url ||
-      images['600x']?.url
-
-    if (best) return cleanText(best)
-  }
-
-  for (const value of Object.values(data)) {
-    const result = getImage(value, depth + 1)
-    if (result) return result
-  }
-
-  return null
-}
-
-function extractImages(html) {
-  const images = new Set()
-
-  const patterns = [
-    /"url"\s*:\s*"(https?:\\?\/\\?\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/gi,
-    /https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+/gi
-  ]
-
-  for (const pattern of patterns) {
-    let match
-
-    while ((match = pattern.exec(html)) !== null) {
-      const url = cleanText(match[1] || match[0])
-        .replace(/[\\]+/g, '')
-
-      if (url.includes('i.pinimg.com')) {
-        // Conservar la URL original. No cambiar el tamaño por /originals/.
-        images.add(url)
-      }
-    }
-  }
-
-  return [...images]
-}
-
-async function searchPinterest(query, limit = LIMIT) {
-  const searchPath = `/search/pins/?q=${encodeURIComponent(query)}`
-  const searchUrl = `${HOST}${searchPath}`
-
-  const { jar, html } = await createSession(searchUrl)
-
-  let images = []
-  const csrf = jar.get('csrftoken')
-
-  try {
-    const apiUrl = `${HOST}/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(searchPath)}&data=${encodeURIComponent(JSON.stringify({
-      options: {
-        query,
-        scope: 'pins',
-        page_size: limit
-      },
-      context: {}
-    }))}`
-
-    const response = await request(apiUrl, {
-      headers: {
-        ...BASE_HEADERS,
-        Accept: 'application/json, text/javascript, */*',
-        Referer: searchUrl,
-        Cookie: jar.header(),
-        ...(csrf ? { 'X-CSRFToken': csrf } : {}),
-        'X-Requested-With': 'XMLHttpRequest'
-      }
-    })
-
-    jar.update(response)
-
-    if (response.ok) {
-      const json = await response.json()
-      const results = json?.resource_response?.data?.results || []
-
-      images = results
-        .map(item => getImage(item))
-        .filter(Boolean)
-    } else {
-      console.log(`[PIN] API HTTP ${response.status}`)
-    }
-  } catch (error) {
-    console.log('[PIN] API:', error.message)
-  }
-
-  if (!images.length) {
-    images = extractImages(html)
-  }
-
-  return [...new Set(images)].slice(0, limit)
+return edges
+.map(e =>
+e?.node?.images_orig?.url ||
+e?.node?.images_736x?.url
+)
+.filter(Boolean);
 }
 
 async function getPin(url) {
-  if (!isPinterestUrl(url)) {
-    throw new Error('El enlace no parece ser de Pinterest.')
-  }
+const res = await fetch(url, {
+headers: {
+"User-Agent": UA,
+"Accept-Language": "es-419,es;q=0.9"
+},
+redirect: "follow"
+});
 
-  const { html } = await createSession(url)
-
-  return extractImages(html).slice(0, LIMIT)
+if (!res.ok) {
+throw new Error(Pinterest respondió ${res.status});
 }
 
-async function downloadImage(url) {
-  const response = await request(url, {
-    headers: {
-      'User-Agent': UA,
-      Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-      'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-      Referer: `${HOST}/`,
-      'Sec-Fetch-Dest': 'image',
-      'Sec-Fetch-Mode': 'no-cors',
-      'Sec-Fetch-Site': 'cross-site'
-    },
-    redirect: 'follow'
-  })
+const html = await res.text();
 
-  if (!response.ok) {
-    const body = await response.text().catch(() => '')
-
-    console.log('[PIN CDN]', {
-      status: response.status,
-      url,
-      type: response.headers.get('content-type'),
-      server: response.headers.get('server')
-    })
-
-    throw new Error(`Error descargando imagen: HTTP ${response.status} · ${body.slice(0, 150)}`)
-  }
-
-  const type = response.headers.get('content-type') || ''
-
-  if (!type.startsWith('image/')) {
-    throw new Error(`El CDN devolvió un contenido inválido: ${type}`)
-  }
-
-  const buffer = Buffer.from(await response.arrayBuffer())
-
-  if (!buffer.length) {
-    throw new Error('La imagen está vacía.')
-  }
-
-  return buffer
+return {
+info: parsePinHtml(html),
+cookies: cookiesFrom(res),
+finalUrl: res.url
+};
 }
 
-async function sendAlbum(sock, jid, images, quoted, caption = '') {
-  const album = generateWAMessageFromContent(jid, {
-    messageContextInfo: {},
-    albumMessage: {
-      expectedImageCount: images.length
-    }
-  }, quoted ? { quoted } : {})
+async function getRelated(finalUrl, cookies, count) {
+const id = finalUrl.match(PIN_ID_RE)?.[1];
 
-  await sock.relayMessage(jid, album.message, {
-    messageId: album.key.id
-  })
+if (!id) return [];
 
-  for (let i = 0; i < images.length; i++) {
-    const buffer = await downloadImage(images[i])
+const host = new URL(finalUrl).origin;
+const csrf = cookies.match(/csrftoken=([^;]+)/)?.[1] || "";
 
-    const image = await generateWAMessage(jid, {
-      image: buffer,
-      mimetype: 'image/jpeg',
-      ...(i === 0 && caption ? { caption } : {})
-    }, {
-      upload: sock.waUploadToServer
-    })
-
-    image.message.messageContextInfo = {
-      messageAssociation: {
-        associationType: 1,
-        parentMessageKey: album.key
-      }
-    }
-
-    await sock.relayMessage(jid, image.message, {
-      messageId: image.key.id
-    })
-
-    await delay(500)
-  }
+const res = await fetch(${host}/_/graphql/, {
+method: "POST",
+headers: {
+"User-Agent": UA,
+Accept: "application/json",
+"Content-Type": "application/json",
+"X-Requested-With": "XMLHttpRequest",
+"X-CSRFToken": csrf,
+"X-Pinterest-Source-Url": /pin/${id}/,
+"X-Pinterest-GraphQL-Name":
+"GatedCloseupRelatedPinsFeedQuery",
+"X-Pinterest-PWS-Handler": "www/pin/[id].js",
+Origin: host,
+Referer: finalUrl,
+Cookie: cookies
+},
+body: JSON.stringify({
+queryHash: RELATED_HASH,
+variables: {
+pinId: id,
+count: 25
 }
+})
+});
+
+if (!res.ok) return [];
+
+return parseRelated(await res.json()).slice(0, count);
+}
+
+/* ───────── DESCARGA DE IMÁGENES ───────── */
+
+function imageVariants(url) {
+const variants = [
+url,
+url.replace("/736x/", "/474x/"),
+url.replace("/736x/", "/originals/"),
+url.replace("/736x/", "/236x/"),
+url.replace("/originals/", "/736x/"),
+url.replace("/474x/", "/736x/")
+];
+
+return [...new Set(variants)];
+}
+
+async function getImage(url) {
+const headers = {
+"User-Agent": UA,
+Referer: "https://www.pinterest.com/",
+Accept:
+"image/avif,image/webp,image/apng,image/,/*;q=0.8"
+};
+
+for (const variant of imageVariants(url)) {
+try {
+const res = await fetch(variant, {
+headers,
+redirect: "follow"
+});
+
+if (!res.ok) continue;  
+
+  const type = res.headers.get("content-type") || "";  
+
+  if (!type.startsWith("image/")) continue;  
+
+  const buffer = Buffer.from(await res.arrayBuffer());  
+
+  if (buffer.length > 1000) {  
+    return buffer;  
+  }  
+} catch {}
+
+}
+
+return null;
+}
+
+function toThumb(url) {
+return url.replace(
+//(?:originals|236x|474x|564x)//,
+"/736x/"
+);
+}
+
+/* ───────── BÚSQUEDA PINTEREST ───────── */
+
+async function searchPinterest(query, limit = 10) {
+const host = "https://www.pinterest.com";
+
+const sourceUrl =
+/search/pins/?q=${encodeURIComponent(query)}&rs=typed;
+
+const page = await fetch(host + sourceUrl, {
+headers: {
+"User-Agent": UA,
+"Accept-Language": "es-419,es;q=0.9"
+},
+redirect: "follow"
+});
+
+if (!page.ok) {
+throw new Error(Página Pinterest HTTP ${page.status});
+}
+
+const cookies = cookiesFrom(page);
+const html = await page.text();
+const csrf = cookies.match(/csrftoken=([^;]+)/)?.[1] || "";
+
+const data = JSON.stringify({
+options: {
+query,
+scope: "pins",
+page_size: Math.max(limit * 5, 50),
+bookmarks: [],
+rs: "typed"
+},
+context: {}
+});
+
+const qs = new URLSearchParams({
+source_url: sourceUrl,
+data,
+_: String(Date.now())
+});
+
+let json = null;
+let results = [];
+
+try {
+const res = await fetch(
+${host}/resource/BaseSearchResource/get/?${qs},
+{
+headers: {
+"User-Agent": UA,
+Accept:
+"application/json, text/javascript, /; q=0.01",
+"X-Requested-With": "XMLHttpRequest",
+"X-CSRFToken": csrf,
+"X-Pinterest-Source-Url": sourceUrl,
+"X-Pinterest-PWS-Handler":
+"www/search/[scope].js",
+"X-Pinterest-AppState": "active",
+Referer: host + sourceUrl,
+Cookie: cookies
+}
+}
+);
+
+if (res.ok) {  
+  json = await res.json();  
+
+  results =  
+    json?.resource_response?.data?.results || [];  
+}
+
+} catch (error) {
+console.error("PINTEREST SEARCH:", error.message);
+}
+
+const found = new Set();
+
+for (const item of results) {
+const url =
+item?.images?.orig?.url ||
+item?.images?.["736x"]?.url;
+
+if (url) found.add(toThumb(url));
+
+}
+
+// Respaldo HTML
+const regex =
+/https://i.pinimg.com/(?:originals|\d+x)/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2}/([0-9a-f]{32}).(?:jpg|jpeg|png|webp)/gi;
+
+for (const match of html
+.replace(/\u002F/g, "/")
+.matchAll(regex)) {
+found.add(toThumb(match[0]));
+}
+
+return {
+urls: [...found],
+json,
+total: found.size
+};
+}
+
+/* ───────── ÁLBUM ───────── */
+
+async function sendAlbum(sock, jid, buffers, { quoted, caption }) {
+const album = generateWAMessageFromContent(
+jid,
+{
+messageContextInfo: {},
+albumMessage: {
+expectedImageCount: buffers.length
+}
+},
+quoted ? { quoted } : {}
+);
+
+await sock.relayMessage(
+album.key.remoteJid,
+album.message,
+{
+messageId: album.key.id
+}
+);
+
+for (let i = 0; i < buffers.length; i++) {
+const img = await generateWAMessage(
+album.key.remoteJid,
+{
+image: buffers[i],
+...(i === 0 ? { caption: caption || "" } : {})
+},
+{
+upload: sock.waUploadToServer
+}
+);
+
+img.message.messageContextInfo = {  
+  messageAssociation: {  
+    associationType: 1,  
+    parentMessageKey: album.key  
+  }  
+};  
+
+await sock.relayMessage(  
+  img.key.remoteJid,  
+  img.message,  
+  {  
+    messageId: img.key.id  
+  }  
+);  
+
+await delay(500);
+
+}
+}
+
+/* ───────── COMANDO ───────── */
 
 export default {
-  name: ['pin'],
-  description: 'Busca y descarga imágenes de Pinterest',
-  category: 'dl',
-  ownerOnly: false,
+name: ["prueba"],
+description: "Pinterest: link, tags y JSON",
+category: "search",
+ownerOnly: true,
 
-  async run({ sock, from, msg, text, args, reply, react }) {
-    try {
-      const input = (text || args?.join(' ') || '').trim()
+async run({ sock, from, msg, text, reply, react }) {
+const raw = String(text || "").trim();
 
-      if (!input) {
-        return reply('📌 Usa:\n.pin tag\n.pin url')
-      }
+if (!raw) {  
+  return reply(  
+    "*Uso:*\n" +  
+    "• .prueba <link del pin> [relacionados 0-5]\n" +  
+    "• .prueba kaiser blue lock\n" +  
+    "• .prueba kaiser x10\n" +  
+    "• .prueba kaiser json\n"  
+  );  
+}  
 
-      await react('⏳')
+try {  
+  await react?.("🔎");  
 
-      let images
-      let caption
+  const link = raw  
+    .split(/\s+/)  
+    .find(a => /pinterest\.|pin\.it/i.test(a));  
 
-      if (isPinterestUrl(input)) {
-        images = await getPin(input)
-        caption = '📌 Imagen de Pinterest'
-      } else {
-        images = await searchPinterest(input)
-        caption = `📌 Pinterest: ${input}`
-      }
+  /* ───────── MODO LINK ───────── */  
 
-      if (!images.length) {
-        await react('❌')
-        return reply('No encontré imágenes para esa búsqueda.')
-      }
+  if (link) {  
+    const n = Math.min(  
+      Math.max(  
+        parseInt(  
+          raw.split(/\s+/).find(a => /^\d+$/.test(a)) ||  
+          "0",  
+          10  
+        ),  
+        0  
+      ),  
+      5  
+    );  
 
-      await sendAlbum(sock, from, images, msg, caption)
+    const { info, cookies, finalUrl } =  
+      await getPin(link);  
 
-      await react('✅')
-    } catch (error) {
-      console.error('[PIN ERROR]', error)
-      await react('❌')
-      await reply(`Error: ${error.message}`)
-    }
-  }
+    if (!info.image) {  
+      await react?.("❌");  
+      return reply(  
+        "❌ No encontré la imagen (¿pin privado o video?)."  
+      );  
+    }  
+
+    const buffer = await getImage(info.image);  
+
+    if (!buffer) {  
+      await react?.("❌");  
+      return reply("❌ No pude descargar la imagen del pin.");  
+    }  
+
+    const caption =  
+      `📌 *${info.title || "Sin título"}*\n` +  
+      (info.author ? `👤 ${info.author}\n` : "") +  
+      (info.date ? `📅 ${info.date.slice(0, 10)}` : "");  
+
+    await sock.sendMessage(  
+      from,  
+      {  
+        image: buffer,  
+        caption  
+      },  
+      {  
+        quoted: msg  
+      }  
+    );  
+
+    if (n > 0) {  
+      const rel = await getRelated(  
+        finalUrl,  
+        cookies,  
+        n  
+      );  
+
+      if (!rel.length) {  
+        await reply(  
+          "⚠️ No pude traer relacionados."  
+        );  
+      }  
+
+      for (const url of rel) {  
+        const image = await getImage(url);  
+
+        if (!image) continue;  
+
+        await sock.sendMessage(  
+          from,  
+          {  
+            image  
+          },  
+          {  
+            quoted: msg  
+          }  
+        );  
+
+        await delay(1200);  
+      }  
+    }  
+
+    await react?.("✅");  
+    return;  
+  }  
+
+  /* ───────── MODO TAGS ───────── */  
+
+  const jsonMode = /\bjson\b/i.test(raw);  
+
+  const countMatch = raw.match(/\bx(\d{1,2})\b/i);  
+
+  const limit = Math.min(  
+    Math.max(  
+      parseInt(countMatch?.[1] || "10", 10),  
+      1  
+    ),  
+    10  
+  );  
+
+  const query = raw  
+    .replace(/\bx\d{1,2}\b/i, "")  
+    .replace(/\bjson\b/gi, "")  
+    .replace(/,/g, " ")  
+    .replace(/\s+/g, " ")  
+    .trim();  
+
+  if (!query) {  
+    return reply(  
+      "Escribe al menos un tag. Ej: .prueba kaiser"  
+    );  
+  }  
+
+  await reply(  
+    `🔎 Buscando *${query}*...\nObjetivo: ${limit} imágenes`  
+  );  
+
+  const result = await searchPinterest(  
+    query,  
+    limit  
+  );  
+
+  /* ───────── MODO JSON ───────── */  
+
+  if (jsonMode) {  
+    const output = {  
+      query,  
+      total: result.total,  
+      results: result.urls,  
+      pinterest_response: result.json  
+    };  
+
+    return reply(  
+      "```json\n" +  
+      JSON.stringify(output, null, 2).slice(0, 15000) +  
+      "\n```"  
+    );  
+  }  
+
+  if (!result.urls.length) {  
+    await react?.("❌");  
+
+    return reply(  
+      "❌ Pinterest no devolvió resultados.\n" +  
+      "Puede estar solicitando login o captcha."  
+    );  
+  }  
+
+  /* ───────── VALIDAR Y DESCARGAR ───────── */  
+
+  const images = [];  
+  let checked = 0;  
+
+  for (const url of result.urls) {  
+    if (images.length >= limit) break;  
+
+    checked++;  
+
+    const buffer = await getImage(url);  
+
+    if (!buffer) {  
+      console.log("PIN 403/FAIL:", url);  
+      continue;  
+    }  
+
+    images.push(buffer);  
+
+    console.log(  
+      `PIN OK: ${images.length}/${limit}`  
+    );  
+  }  
+
+  if (!images.length) {  
+    await react?.("❌");  
+
+    return reply(  
+      "❌ Ninguna imagen pudo descargarse.\n" +  
+      `URLs encontradas: ${result.total}`  
+    );  
+  }  
+
+  await reply(  
+    `📥 Descarga completada: ${images.length}/${limit}\n` +  
+    `🔎 URLs encontradas: ${result.total}\n` +  
+    `🧪 URLs comprobadas: ${checked}`  
+  );  
+
+  /* ───────── ENVÍO ───────── */  
+
+  if (images.length >= 2) {  
+    try {  
+      await sendAlbum(sock, from, images, {  
+        quoted: msg,  
+        caption: `📌 Pinterest: ${query}\n🖼️ ${images.length} imágenes`  
+      });  
+    } catch (error) {  
+      console.error("ALBUM ERROR:", error);  
+
+      await reply(  
+        `⚠️ Falló el álbum: ${error.message}\nEnviando individualmente...`  
+      );  
+
+      for (let i = 0; i < images.length; i++) {  
+        await sock.sendMessage(  
+          from,  
+          {  
+            image: images[i],  
+            ...(i === 0  
+              ? {  
+                  caption: `📌 Pinterest: ${query}`  
+                }  
+              : {})  
+          },  
+          {  
+            quoted: msg  
+          }  
+        );  
+
+        await delay(700);  
+      }  
+    }  
+  } else {  
+    await sock.sendMessage(  
+      from,  
+      {  
+        image: images[0],  
+        caption: `📌 Pinterest: ${query}`  
+      },  
+      {  
+        quoted: msg  
+      }  
+    );  
+  }  
+
+  await react?.("✅");  
+
+} catch (error) {  
+  console.error("PRUEBA PINTEREST:", error);  
+
+  await reply(  
+    `❌ Error en el scraper.\n\nDetalle: ${error.message}`  
+  );  
+
+  await react?.("❌");  
 }
+
+}
+};
