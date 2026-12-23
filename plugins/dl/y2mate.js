@@ -161,7 +161,7 @@ const cleanFileName = name =>
   String(name).replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 100) || 'audio'
 
 export default {
-  name: 'y2mate',
+  name: 'play',
   description: 'Descarga audio de YouTube con y2mate',
   category: 'dl',
   ownerOnly: false,
