@@ -4,14 +4,16 @@ const HOST = 'https://www.pinterest.com'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const LIMIT = 10
 
-const headers = {
+const BASE_HEADERS = {
   'User-Agent': UA,
-  'Accept': 'text/html,application/json',
-  'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'
+  'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+  Accept: 'text/html,application/json',
+  'Sec-Fetch-Site': 'same-origin',
+  'Sec-Fetch-Mode': 'cors'
 }
 
 function cleanText(text = '') {
-  return text
+  return String(text)
     .replace(/\\u002F/g, '/')
     .replace(/\\u003D/g, '=')
     .replace(/&amp;/g, '&')
@@ -20,21 +22,94 @@ function cleanText(text = '') {
 }
 
 function normalizeUrl(url = '') {
-  return cleanText(url)
-    .replace(/&amp;/g, '&')
-    .replace(/\\u002F/g, '/')
+  return cleanText(url).replace(/&amp;/g, '&')
 }
 
-function isPinterestUrl(url) {
-  return /(^|\.)pinterest\.com|pin\.it/i.test(url)
+function isPinterestUrl(value) {
+  try {
+    const hostname = new URL(value).hostname.toLowerCase()
+    return hostname === 'pinterest.com' ||
+      hostname.endsWith('.pinterest.com') ||
+      hostname === 'pin.it'
+  } catch {
+    return false
+  }
 }
 
-function getImage(data) {
-  if (!data) return null
+function createCookieJar() {
+  const cookies = new Map()
+
+  return {
+    update(response) {
+      const setCookies = response.headers.getSetCookie?.() || []
+      const fallback = response.headers.get('set-cookie')
+
+      for (const cookie of setCookies.length ? setCookies : fallback ? [fallback] : []) {
+        const part = cookie.split(';')[0]
+        const index = part.indexOf('=')
+
+        if (index > 0) {
+          cookies.set(part.slice(0, index).trim(), part.slice(index + 1).trim())
+        }
+      }
+    },
+
+    get(name) {
+      return cookies.get(name)
+    },
+
+    header() {
+      return [...cookies.entries()]
+        .map(([key, value]) => `${key}=${value}`)
+        .join('; ')
+    }
+  }
+}
+
+async function request(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    signal: AbortSignal.timeout(30000)
+  })
+
+  return response
+}
+
+async function createSession(url) {
+  const jar = createCookieJar()
+
+  const response = await request(url, {
+    headers: {
+      ...BASE_HEADERS,
+      Referer: HOST + '/'
+    }
+  })
+
+  jar.update(response)
+
+  if (!response.ok) {
+    throw new Error(`Pinterest rechazó la sesión: HTTP ${response.status}`)
+  }
+
+  const html = await response.text()
+
+  return { jar, html }
+}
+
+function getImage(data, depth = 0) {
+  if (!data || depth > 12) return null
 
   if (typeof data === 'string') {
     const url = normalizeUrl(data)
-    return /\.(jpg|jpeg|png|webp)(\?|$)/i.test(url) ? url : null
+
+    if (
+      url.includes('i.pinimg.com') &&
+      /\.(jpg|jpeg|png|webp)(\?|$)/i.test(url)
+    ) {
+      return url
+    }
+
+    return null
   }
 
   if (typeof data !== 'object') return null
@@ -52,7 +127,7 @@ function getImage(data) {
   }
 
   for (const value of Object.values(data)) {
-    const result = getImage(value)
+    const result = getImage(value, depth + 1)
     if (result) return result
   }
 
@@ -63,8 +138,8 @@ function extractImages(html) {
   const images = new Set()
 
   const patterns = [
-    /"url":"(https?:\\?\/\\?\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/gi,
-    /https?:\/\/i\.pinimg\.com\/[^"'\\\s]+/gi
+    /"url"\s*:\s*"(https?:\\?\/\\?\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/gi,
+    /https?:\/\/i\.pinimg\.com\/[^"'\\\s<>]+/gi
   ]
 
   for (const pattern of patterns) {
@@ -72,43 +147,105 @@ function extractImages(html) {
 
     while ((match = pattern.exec(html)) !== null) {
       let url = normalizeUrl(match[1] || match[0])
-      url = url.replace(/\\u002F/g, '/')
+      url = url.replace(/[\\]+/g, '')
 
-      if (url.includes('i.pinimg.com')) {
-        url = url.replace(/\/\d+x\//, '/originals/')
-        images.add(url)
-      }
+      if (!url.includes('i.pinimg.com')) continue
+
+      url = url.replace(/\/\d+x\//, '/originals/')
+      url = url.replace(/&amp;/g, '&')
+
+      images.add(url)
     }
   }
 
   return [...images]
 }
 
-async function searchPinterest(query, limit = LIMIT) {
-  const url = `${HOST}/resource/BaseSearchResource/get/?source_url=%2Fsearch%2Fpins%2F%3Fq%3D${encodeURIComponent(query)}&data=${encodeURIComponent(JSON.stringify({
-    options: {
-      query,
-      scope: 'pins',
-      page_size: limit
-    },
-    context: {}
-  }))}`
+function extractInitialData(html) {
+  const patterns = [
+    /<script[^>]*id="__PWS_DATA__"[^>]*>([\s\S]*?)<\/script>/i,
+    /var\s+__PWS_INITIAL_PROPS__\s*=\s*({[\s\S]*?});/i,
+    /window\.__PWS_INITIAL_PROPS__\s*=\s*({[\s\S]*?});/i
+  ]
 
-  const response = await fetch(url, {
-    headers: {
-      ...headers,
-      Referer: HOST
+  for (const pattern of patterns) {
+    const match = html.match(pattern)
+
+    if (!match) continue
+
+    try {
+      return JSON.parse(match[1])
+    } catch {}
+  }
+
+  return null
+}
+
+function extractFromHtml(html) {
+  const images = extractImages(html)
+  const data = extractInitialData(html)
+
+  if (data) {
+    const serialized = JSON.stringify(data)
+
+    for (const url of extractImages(serialized)) {
+      images.push(url)
     }
-  })
+  }
 
-  if (!response.ok) throw new Error(`Pinterest respondió ${response.status}`)
+  return [...new Set(images)]
+}
 
-  const json = await response.json()
-  const results = json?.resource_response?.data?.results || []
+async function searchPinterest(query, limit = LIMIT) {
+  const searchPath = `/search/pins/?q=${encodeURIComponent(query)}`
+  const searchUrl = `${HOST}${searchPath}`
 
-  const images = results
-    .map(item => getImage(item))
-    .filter(Boolean)
+  const { jar, html } = await createSession(searchUrl)
+
+  let images = []
+
+  const csrf = jar.get('csrftoken')
+
+  try {
+    const apiUrl = `${HOST}/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(searchPath)}&data=${encodeURIComponent(JSON.stringify({
+      options: {
+        query,
+        scope: 'pins',
+        page_size: limit
+      },
+      context: {}
+    }))}`
+
+    const response = await request(apiUrl, {
+      headers: {
+        ...BASE_HEADERS,
+        Accept: 'application/json, text/javascript, */*',
+        Referer: searchUrl,
+        Cookie: jar.header(),
+        ...(csrf ? { 'X-CSRFToken': csrf } : {}),
+        'X-Requested-With': 'XMLHttpRequest'
+      }
+    })
+
+    jar.update(response)
+
+    if (response.ok) {
+      const json = await response.json()
+      const results = json?.resource_response?.data?.results || []
+
+      images = results
+        .map(item => getImage(item))
+        .filter(Boolean)
+    } else {
+      console.log(`[PIN] API HTTP ${response.status}`)
+    }
+  } catch (error) {
+    console.log('[PIN] API:', error.message)
+  }
+
+  if (!images.length) {
+    images = extractFromHtml(html)
+  }
 
   return [...new Set(images)].slice(0, limit)
 }
@@ -118,35 +255,36 @@ async function getPin(url) {
     throw new Error('El enlace no parece ser de Pinterest.')
   }
 
-  const response = await fetch(url, {
-    headers: {
-      ...headers,
-      Referer: HOST
-    },
-    redirect: 'follow'
-  })
-
-  if (!response.ok) throw new Error(`Pinterest respondió ${response.status}`)
-
-  const html = await response.text()
-  const images = extractImages(html)
-
-  if (!images.length) {
-    const image = getImage(html)
-    if (image) images.push(image)
-  }
+  const { html } = await createSession(url)
+  const images = extractFromHtml(html)
 
   return [...new Set(images)].slice(0, LIMIT)
 }
 
 async function downloadImage(url) {
-  const response = await fetch(url, { headers })
+  const response = await request(url, {
+    headers: {
+      ...BASE_HEADERS,
+      Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+      Referer: HOST + '/'
+    }
+  })
 
-  if (!response.ok) throw new Error('No se pudo descargar la imagen.')
+  if (!response.ok) {
+    throw new Error(`Error descargando imagen: HTTP ${response.status}`)
+  }
+
+  const type = response.headers.get('content-type') || ''
+
+  if (!type.startsWith('image/')) {
+    throw new Error('Pinterest no devolvió un archivo de imagen.')
+  }
 
   const buffer = Buffer.from(await response.arrayBuffer())
 
-  if (!buffer.length) throw new Error('La imagen está vacía.')
+  if (!buffer.length) {
+    throw new Error('La imagen está vacía.')
+  }
 
   return buffer
 }
@@ -205,8 +343,8 @@ export default {
 
       await react('⏳')
 
-      let images = []
-      let caption = ''
+      let images
+      let caption
 
       if (isPinterestUrl(input)) {
         images = await getPin(input)
