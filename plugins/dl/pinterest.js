@@ -358,8 +358,8 @@ async function sendAlbum(sock, jid, buffers, { quoted, caption }) {
 export default {
   name: ["pin", "pinterest"],
   description: "Pinterest: links y búsqueda por tags",
-  category: "search",
-  ownerOnly: true,
+  category: "dl",
+  ownerOnly: false,
 
   async run({ sock, from, msg, text, reply, react }) {
     const raw = String(text || "").trim();
