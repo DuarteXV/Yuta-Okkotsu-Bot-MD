@@ -11,7 +11,7 @@ const GRUPOS_TTL = 5 * 60 * 1000
 const BANNER_TTL = 60 * 60 * 1000
 
 const CANAL = {
-  newsletterJid: '120363420979328566@newsletter',
+  newsletterJid: '120363431393215664@newsletter',
   newsletterName: '⏤͟͟͞͞★꙲⃝͟𝐘𝐔𝐓𝐀 𝐎𝐊𝐊𝐎𝐓𝐒𝐔 │ 𝐂𝐇𝐀𝐍𝐍𝐄𝐋 ◌Ⳋ𝅄',
   serverMessageId: -1
 }
