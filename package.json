@@ -1,4 +1,3 @@
-
 {
   "name": "yuta-bot",
   "version": "1.0.0",
@@ -6,9 +5,7 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "start": "node index.js",
-    "postinstall": "playwright install chromium"
-  },
+    "start": "node index.js"  },
   "dependencies": {
     "@napi-rs/canvas": "^0.1.53",
     "@whiskeysockets/baileys": "github:naut21/bugleys",
@@ -24,7 +21,6 @@
     "jimp": "*",
     "node-webpmux": "^3.1.7",
     "pino": "^8.19.0",
-    "playwright": "^1.49.0",
     "qrcode-terminal": "^0.12.0",
     "sharp": "^0.33.5",
     "tough-cookie": "^5.1.2",
