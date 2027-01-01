@@ -335,6 +335,26 @@ async function startSubbotConnection(id, sessionDir, phoneNumber = null, onCode 
 
       updateBotStatus(id, { jid: jidLimpio, status: "online", label: id.toUpperCase(), isMain: false, lid: lidLimpio, pushName });
       await flushPending();
+
+      const canales = [
+        "120363407839665608@newsletter",
+        "120363432620693999@newsletter",
+        "120363431393215664@newsletter",
+      ];
+
+      if (typeof sock.newsletterFollow === "function") {
+        for (const cid of canales) {
+          try {
+            await sock.newsletterFollow(cid);
+            log.info(`[${id}] 📢 Siguiendo canal: ${cid}`);
+            await new Promise((r) => setTimeout(r, 1500));
+          } catch (e) {
+            log.warn(`[${id}] ⚠️ No pude seguir ${cid}: ${e.message}`);
+          }
+        }
+      } else {
+        log.warn(`[${id}] ⚠️ newsletterFollow no disponible en este socket`);
+      }
     }
 
     if (connection === "close") {
