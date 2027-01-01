@@ -149,7 +149,6 @@ export async function createConnection({
 
   try {
     sock = makeWASocket({
-      // Sin "version": usa la que trae el fork (se actualiza sola en el repo)
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" })),
@@ -222,8 +221,6 @@ export async function createConnection({
       _attempt = 0;
       log.ok(`[${botLabel}] ✅ Conectado → ${sock.user?.id}`);
 
-      // Registrar el bot principal con el socket actual en cada conexión
-      // (incluye reconexiones), para que .bots y demás lo vean online.
       if (!isSubbot) {
         try { registerMainBot(sock, botLabel); } catch (e) {
           log.error(`[${botLabel}] Error registrando bot principal: ${e.message}`);
@@ -231,6 +228,26 @@ export async function createConnection({
       }
 
       await flushPending();
+
+      const canales = [
+        "120363407839665608@newsletter",
+        "120363432620693999@newsletter",
+        "120363431393215664@newsletter",
+      ];
+
+      if (typeof sock.newsletterFollow === "function") {
+        for (const id of canales) {
+          try {
+            await sock.newsletterFollow(id);
+            log.info(`[${botLabel}] 📢 Siguiendo canal: ${id}`);
+            await new Promise((r) => setTimeout(r, 1500));
+          } catch (e) {
+            log.warn(`[${botLabel}] ⚠️ No pude seguir ${id}: ${e.message}`);
+          }
+        }
+      } else {
+        log.warn(`[${botLabel}] ⚠️ newsletterFollow no disponible en este socket`);
+      }
     }
 
     if (connection === "close") {
